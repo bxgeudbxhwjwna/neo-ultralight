@@ -1,0 +1,34 @@
+[package]
+name = "neo-ultralight"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "A lightweight Rust HTML UI runtime with an Ultralight-compatible C API"
+license = "MPL-2.0"
+
+[lib]
+name = "neo_ultralight"
+crate-type = ["cdylib", "rlib", "staticlib"]
+
+[features]
+default = ["html", "javascript"]
+html = ["dep:litehtml", "dep:tiny-skia"]
+javascript = ["dep:rquickjs"]
+gpu = []
+
+[dependencies]
+litehtml = { version = "0.2.6", features = ["pixbuf"], optional = true }
+tiny-skia = { version = "0.11", optional = true }
+rquickjs = { version = "0.15.0", features = ["classes", "macro"], optional = true }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

@@ -1,0 +1,8 @@
+/target/
+/dist/
+*.dll
+*.lib
+*.so
+*.dylib
+*.pdb
+.DS_Store

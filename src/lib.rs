@@ -1,0 +1,33 @@
+//! neo-ultralight: embeddable HTML UI with an Ultralight 2.0-compatible C ABI.
+//!
+//! All returned owned handles must be released by their matching `ulDestroy*`
+//! function. Handles documented as borrowed remain owned by their parent.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod bitmap;
+pub mod buffer;
+pub mod config;
+pub mod events;
+#[cfg(feature = "javascript")]
+pub mod javascript;
+pub mod platform;
+pub mod renderer;
+pub mod string;
+pub mod types;
+
+pub use types::*;
+
+/// Catch Rust panics before they can unwind across a foreign ABI boundary.
+pub(crate) fn ffi<T: Default>(f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_default()
+}
+
+/// # Safety
+/// `ptr` must be null or a valid pointer to a UTF-8 string for `len` bytes.
+pub(crate) unsafe fn utf8_slice<'a>(ptr: *const i8, len: usize) -> Option<&'a [u8]> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: The caller guarantees a readable buffer of the supplied length.
+    Some(unsafe { std::slice::from_raw_parts(ptr.cast(), len) })
+}
