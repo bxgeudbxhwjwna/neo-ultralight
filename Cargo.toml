@@ -14,12 +14,14 @@ crate-type = ["cdylib", "rlib", "staticlib"]
 default = ["html", "javascript"]
 html = ["dep:litehtml", "dep:tiny-skia"]
 javascript = ["dep:rquickjs"]
-gpu = []
+gpu = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
 litehtml = { version = "0.2.6", features = ["pixbuf"], optional = true }
 tiny-skia = { version = "0.11", optional = true }
 rquickjs = { version = "0.15.0", features = ["classes", "macro"], optional = true }
+wgpu = { version = "=24.0.5", optional = true, default-features = false, features = ["dx12"] }
+pollster = { version = "0.4", optional = true }
 
 # litehtml-sys 0.2.5 misses a const char* stylesheet instantiation on MinGW.
 [patch.crates-io]

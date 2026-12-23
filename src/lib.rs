@@ -10,6 +10,8 @@ pub mod config;
 #[cfg(feature = "html")]
 pub mod document;
 pub mod events;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 #[cfg(feature = "javascript")]
 pub mod javascript;
 #[cfg(feature = "javascript")]
