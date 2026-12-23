@@ -37,13 +37,15 @@ typedef void (*ULUserDataDestroyCallback)(void* user_data);
 
 typedef struct { int left, top, right, bottom; } ULIntRect;
 typedef struct { float left, top, right, bottom; } ULRect;
-typedef struct { uint8_t red, green, blue, alpha; } ULColor;
+typedef enum { kULColorSpace_SRGB = 0 } ULColorSpace;
+typedef enum {
+  kULColorFlags_Set = 1 << 0,
+  kULColorFlags_Invalid = 1 << 1
+} ULColorFlags;
 typedef struct {
-  bool is_empty;
-  uint32_t width, height, texture_id, texture_width, texture_height, texture_format;
-  ULRect uv_coords;
-  uint32_t render_buffer_id;
-} ULRenderTarget;
+  float r, g, b, a;
+  unsigned char space, flags;
+} ULColor;
 
 typedef enum {
   kBitmapFormat_A8_UNORM = 0,
@@ -58,6 +60,14 @@ typedef enum {
   kBitmapFormat_RGBA32F = 9
 } ULBitmapFormat;
 
+typedef struct {
+  bool is_empty;
+  uint32_t width, height, texture_id, texture_width, texture_height;
+  ULBitmapFormat texture_format;
+  ULRect uv_coords;
+  uint32_t render_buffer_id;
+} ULRenderTarget;
+
 typedef enum { kFaceWinding_Clockwise = 0, kFaceWinding_CounterClockwise = 1 } ULFaceWinding;
 typedef enum { kFontHinting_Smooth = 0, kFontHinting_Normal = 1, kFontHinting_Monochrome = 2, kFontHinting_None = 3 } ULFontHinting;
 typedef enum { kFontProfile_Default = 0, kFontProfile_MacOSLike, kFontProfile_WindowsLike, kFontProfile_Light } ULFontProfile;
@@ -66,7 +76,7 @@ typedef enum { kEffectQuality_Low = 0, kEffectQuality_Medium, kEffectQuality_Hig
 typedef enum { kMemoryProfile_Balanced = 0, kMemoryProfile_LowMemory, kMemoryProfile_Performance } ULMemoryProfile;
 typedef enum { kColorScheme_Auto = 0, kColorScheme_Light, kColorScheme_Dark } ULColorScheme;
 typedef enum { kClipboardReadPolicy_Deny = 0, kClipboardReadPolicy_AllowForAppContent, kClipboardReadPolicy_Allow } ULClipboardReadPolicy;
-typedef enum { kDiagnosticsLevel_Off = 0, kDiagnosticsLevel_Warn, kDiagnosticsLevel_Strict, kDiagnosticsLevel_Auto } ULDiagnosticsLevel;
+typedef enum { kULDiagnosticsLevel_Off = 0, kULDiagnosticsLevel_Warn, kULDiagnosticsLevel_Strict, kULDiagnosticsLevel_Auto } ULDiagnosticsLevel;
 typedef enum { kLogLevel_Fatal = 0, kLogLevel_Error, kLogLevel_Warning, kLogLevel_Info, kLogLevel_Debug } ULLogLevel;
 typedef enum { kRecycleMode_Lightweight = 0, kRecycleMode_Full } ULRecycleMode;
 

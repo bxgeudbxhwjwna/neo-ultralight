@@ -174,11 +174,16 @@ pub unsafe extern "C" fn ulCreateBitmapFromPixels(
     if row_bytes < required_row || size < required_size {
         return std::ptr::null_mut();
     }
+    let Some((padded_row, padded_size)) = checked_size(width, height, format, row_bytes) else {
+        return std::ptr::null_mut();
+    };
+    if row_bytes != padded_row || size < padded_size {
+        return std::ptr::null_mut();
+    }
     // SAFETY: Caller guarantees `size` readable bytes; this function deep-copies them.
-    let source = unsafe { std::slice::from_raw_parts(pixels.cast::<u8>(), size) };
-    let mut bitmap = Bitmap::new(width, height, format, row_bytes.max(required_row)).unwrap();
-    bitmap.size = row_bytes as usize * (bitmap.size / bitmap.row_bytes as usize);
-    bitmap.pixels = source[..bitmap.size.min(source.len())].to_vec();
+    let source = unsafe { std::slice::from_raw_parts(pixels.cast::<u8>(), padded_size) };
+    let mut bitmap = Bitmap::new(width, height, format, row_bytes).unwrap();
+    bitmap.pixels.copy_from_slice(source);
     owned(bitmap)
 }
 /// # Safety
@@ -446,6 +451,7 @@ pub unsafe extern "C" fn ulBitmapDrawBitmap(
 pub struct BitmapSurface {
     pub bitmap: Box<Bitmap>,
     pub dirty: Mutex<Vec<ULIntRect>>,
+    pub(crate) owner: ULView,
 }
 impl BitmapSurface {
     pub fn new(width: u32, height: u32, alignment: u32) -> Option<Self> {
@@ -457,6 +463,7 @@ impl BitmapSurface {
                 alignment,
             )?),
             dirty: Mutex::new(Vec::new()),
+            owner: std::ptr::null_mut(),
         })
     }
     pub(crate) fn replace_pixels(&mut self, pixels: &[u8]) {

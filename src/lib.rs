@@ -7,13 +7,18 @@
 pub mod bitmap;
 pub mod buffer;
 pub mod config;
+#[cfg(feature = "html")]
+pub mod document;
 pub mod events;
 #[cfg(feature = "javascript")]
 pub mod javascript;
+#[cfg(feature = "javascript")]
+pub mod javascript_java;
 pub mod platform;
 pub mod renderer;
 pub mod string;
 pub mod types;
+pub mod view;
 
 pub use types::*;
 

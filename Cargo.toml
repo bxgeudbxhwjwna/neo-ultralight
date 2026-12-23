@@ -21,6 +21,10 @@ litehtml = { version = "0.2.6", features = ["pixbuf"], optional = true }
 tiny-skia = { version = "0.11", optional = true }
 rquickjs = { version = "0.15.0", features = ["classes", "macro"], optional = true }
 
+# litehtml-sys 0.2.5 misses a const char* stylesheet instantiation on MinGW.
+[patch.crates-io]
+litehtml-sys = { path = "third_party/litehtml-sys" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

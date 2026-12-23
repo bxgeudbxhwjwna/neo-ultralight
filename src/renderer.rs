@@ -1,4 +1,2 @@
-//! Renderer and View are implemented in the rendering milestone.
-pub struct Renderer;
-pub struct Session;
-pub struct View;
+//! Public object types are implemented alongside the Renderer and View C ABI.
+pub use crate::view::{Renderer, Session, View};

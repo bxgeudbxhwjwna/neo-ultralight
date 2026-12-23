@@ -143,12 +143,7 @@ impl Default for ViewConfig {
             font_family_pictograph: "Segoe UI Emoji".into(),
             user_agent: String::new(),
             display_id: 0,
-            background_color: ULColor {
-                red: 255,
-                green: 255,
-                blue: 255,
-                alpha: 255,
-            },
+            background_color: ULColor::rgba(1.0, 1.0, 1.0, 1.0),
             preferred_color_scheme: 0,
             clipboard_read_policy: 1,
             match_native_editing_behavior: false,

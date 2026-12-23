@@ -47,14 +47,43 @@ pub struct ULRect {
     pub bottom: f32,
 }
 
+pub const UL_COLOR_SPACE_SRGB: u8 = 0;
+pub const UL_COLOR_FLAGS_SET: u8 = 1 << 0;
+pub const UL_COLOR_FLAGS_INVALID: u8 = 1 << 1;
+
+/// Ultralight 2.0 color. Zero initialization means "unset", not transparent.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ULColor {
-    pub red: u8,
-    pub green: u8,
-    pub blue: u8,
-    pub alpha: u8,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+    pub space: u8,
+    pub flags: u8,
 }
+
+impl ULColor {
+    pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a, space: UL_COLOR_SPACE_SRGB, flags: UL_COLOR_FLAGS_SET }
+    }
+
+    pub fn to_rgba8(self) -> Option<[u8; 4]> {
+        if self.flags & UL_COLOR_FLAGS_SET == 0
+            || self.flags & UL_COLOR_FLAGS_INVALID != 0
+            || self.space != UL_COLOR_SPACE_SRGB
+        {
+            return None;
+        }
+        let channels = [self.r, self.g, self.b, self.a];
+        if channels.iter().any(|channel| !channel.is_finite() || !(0.0..=1.0).contains(channel)) {
+            return None;
+        }
+        Some(channels.map(|channel| (channel * 255.0).round() as u8))
+    }
+}
+
+const _: () = assert!(size_of::<ULColor>() == 20);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
