@@ -65,7 +65,14 @@ pub struct ULColor {
 
 impl ULColor {
     pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
-        Self { r, g, b, a, space: UL_COLOR_SPACE_SRGB, flags: UL_COLOR_FLAGS_SET }
+        Self {
+            r,
+            g,
+            b,
+            a,
+            space: UL_COLOR_SPACE_SRGB,
+            flags: UL_COLOR_FLAGS_SET,
+        }
     }
 
     pub fn to_rgba8(self) -> Option<[u8; 4]> {
@@ -76,7 +83,10 @@ impl ULColor {
             return None;
         }
         let channels = [self.r, self.g, self.b, self.a];
-        if channels.iter().any(|channel| !channel.is_finite() || !(0.0..=1.0).contains(channel)) {
+        if channels
+            .iter()
+            .any(|channel| !channel.is_finite() || !(0.0..=1.0).contains(channel))
+        {
             return None;
         }
         Some(channels.map(|channel| (channel * 255.0).round() as u8))

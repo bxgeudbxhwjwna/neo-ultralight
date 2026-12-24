@@ -1,8 +1,7 @@
 //! JavaScriptCore C API entry points required by ultralight-java's JNI layer.
 //!
-//! These functions extend the core QuickJS adapter in `javascript.rs`. They do
-//! not implement JavaScriptCore classes; `JSObjectMake` always creates a plain
-//! object and merely preserves its private data pointer.
+//! These functions extend the core QuickJS adapter in `javascript.rs`. Class
+//! behavior, including callbacks and private data, lives in `javascript_class`.
 use crate::ffi;
 use crate::javascript::{
     JSContextRef, JSGlobalContextRef, JSObjectRef, JSStringRef, JSType, JSValueRef,
@@ -17,25 +16,148 @@ use std::ffi::CStr;
 use std::ptr;
 use std::sync::Arc;
 
+struct PrivateData {
+    // A strong root would change GC behavior and keep an address occupied.
+    // A WeakRef lets lookups detect collection before an address is reused.
+    weak_ref: qjs::JSValue,
+    data: *mut c_void,
+}
+
 thread_local! {
-    // Key by QuickJS object identity rather than the C handle: callers can own
+    // Key by both runtime identity and QuickJS object identity. Callers can own
     // several handles for the same object and must see the same private data.
-    static PRIVATE_DATA: RefCell<HashMap<usize, *mut c_void>> = RefCell::new(HashMap::new());
+    static PRIVATE_DATA: RefCell<HashMap<(usize, usize), PrivateData>> =
+        RefCell::new(HashMap::new());
+}
+
+fn clear_raw_exception(ctx: *mut qjs::JSContext) {
+    // SAFETY: consumes the pending exception owned by this live context.
+    let exception = unsafe { qjs::JS_GetException(ctx) };
+    unsafe { qjs::JS_FreeValue(ctx, exception) };
+}
+
+fn new_weak_ref(ctx: *mut qjs::JSContext, object: qjs::JSValue) -> Option<qjs::JSValue> {
+    // SAFETY: obtains an owned global object in this context.
+    let global = unsafe { qjs::JS_GetGlobalObject(ctx) };
+    // SAFETY: obtains an owned reference to the standard WeakRef constructor.
+    let constructor = unsafe { qjs::JS_GetPropertyStr(ctx, global, c"WeakRef".as_ptr()) };
+    unsafe { qjs::JS_FreeValue(ctx, global) };
+    if unsafe { qjs::JS_IsException(constructor) } {
+        clear_raw_exception(ctx);
+        return None;
+    }
+    // JS_CallConstructor borrows its argument and returns an owned weak ref.
+    let weak_ref =
+        unsafe { qjs::JS_CallConstructor(ctx, constructor, 1, &object as *const _ as *mut _) };
+    unsafe { qjs::JS_FreeValue(ctx, constructor) };
+    if unsafe { qjs::JS_IsException(weak_ref) } {
+        clear_raw_exception(ctx);
+        None
+    } else {
+        Some(weak_ref)
+    }
+}
+
+fn weak_ref_target(ctx: *mut qjs::JSContext, weak_ref: qjs::JSValue) -> Option<qjs::JSValue> {
+    // SAFETY: WeakRef.prototype.deref is an owned function value.
+    let deref = unsafe { qjs::JS_GetPropertyStr(ctx, weak_ref, c"deref".as_ptr()) };
+    if unsafe { qjs::JS_IsException(deref) } {
+        clear_raw_exception(ctx);
+        return None;
+    }
+    // SAFETY: invokes the intrinsic with the weak ref as its receiver.
+    let target = unsafe { qjs::JS_Call(ctx, deref, weak_ref, 0, ptr::null_mut()) };
+    unsafe { qjs::JS_FreeValue(ctx, deref) };
+    if unsafe { qjs::JS_IsException(target) } {
+        clear_raw_exception(ctx);
+        None
+    } else {
+        Some(target)
+    }
+}
+
+fn ordinary_private_data(value: &crate::javascript::NeoJSValue) -> Option<*mut c_void> {
+    if unsafe { qjs::JS_VALUE_GET_TAG(value.raw) } != qjs::JS_TAG_OBJECT {
+        return None;
+    }
+    let pointer = unsafe { qjs::JS_VALUE_GET_PTR(value.raw) } as usize;
+    if pointer == 0 {
+        return None;
+    }
+    let key = (value.context as usize, pointer);
+    let weak_ref = PRIVATE_DATA.with(|private| {
+        private.borrow().get(&key).map(|entry| {
+            // Do not call potentially script-overridable WeakRef methods while
+            // the side table is borrowed. This duplicate also keeps the weak
+            // reference alive if a re-entrant callback clears the association.
+            unsafe { qjs::JS_DupValue(value.context, entry.weak_ref) }
+        })
+    })?;
+    let target = weak_ref_target(value.context, weak_ref);
+    let matches = target
+        .as_ref()
+        .is_some_and(|target| unsafe { qjs::JS_IsStrictEqual(value.context, *target, value.raw) });
+    if let Some(target) = target {
+        // SAFETY: target is an owned value returned by WeakRef.deref.
+        unsafe { qjs::JS_FreeValue(value.context, target) };
+    }
+    let same_association = |entry: &PrivateData| unsafe {
+        // SAFETY: both WeakRefs are live values in the value's context.
+        qjs::JS_IsStrictEqual(value.context, entry.weak_ref, weak_ref)
+    };
+    let result = if matches {
+        PRIVATE_DATA.with(|private| {
+            private
+                .borrow()
+                .get(&key)
+                .filter(|entry| same_association(entry))
+                .map(|entry| entry.data)
+        })
+    } else {
+        None
+    };
+    let stale = if result.is_none() {
+        PRIVATE_DATA.with(|private| {
+            let mut private = private.borrow_mut();
+            if private.get(&key).is_some_and(same_association) {
+                private.remove(&key)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    if let Some(stale) = stale {
+        // Remove the entry before freeing it, in case destruction re-enters.
+        unsafe { qjs::JS_FreeValue(value.context, stale.weak_ref) };
+    }
+    // SAFETY: release the duplicate taken before calling WeakRef.deref.
+    unsafe { qjs::JS_FreeValue(value.context, weak_ref) };
+    result
 }
 
 /// Drop private-data associations before their QuickJS objects are destroyed.
-/// Call this at the start of `NeoJSGlobalContext::drop`, before draining values.
+/// Call this after class finalization but before draining the context's values.
 pub(crate) fn clear_private_data(global: &NeoJSGlobalContext) {
-    PRIVATE_DATA.with(|private| {
+    let raw_ctx = raw_context(global);
+    let entries = PRIVATE_DATA.with(|private| {
         let mut private = private.borrow_mut();
-        for value in global.values.borrow().iter() {
-            // SAFETY: the raw values are still live and are inspected only for identity.
-            let pointer = unsafe { qjs::JS_VALUE_GET_PTR(value.raw) };
-            if !pointer.is_null() {
-                private.remove(&(pointer as usize));
-            }
-        }
+        let keys = private
+            .keys()
+            .filter(|(ctx, _)| *ctx == raw_ctx as usize)
+            .copied()
+            .collect::<Vec<_>>();
+        keys.into_iter()
+            .filter_map(|key| private.remove(&key))
+            .collect::<Vec<_>>()
     });
+    // Do not hold the table borrow across JS_FreeValue: releasing a weak ref
+    // may run native finalizers which re-enter this API.
+    for entry in entries {
+        // SAFETY: each association owns one WeakRef in this live context.
+        unsafe { qjs::JS_FreeValue(raw_ctx, entry.weak_ref) };
+    }
 }
 
 /// # Safety
@@ -50,11 +172,10 @@ pub unsafe extern "C" fn JSGlobalContextRetain(ctx: JSGlobalContextRef) -> JSGlo
 }
 
 /// # Safety
-/// `global_object_class` is reserved and ignored. Full JSClass behavior is not
-/// provided by this adapter.
+/// `global_object_class` must be null or a live `JSClassRef`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JSGlobalContextCreate(
-    global_object_class: *mut c_void,
+    global_object_class: crate::javascript_class::JSClassRef,
 ) -> JSGlobalContextRef {
     ffi(|| {
         let group = super::javascript::JSContextGroupCreate();
@@ -62,8 +183,9 @@ pub unsafe extern "C" fn JSGlobalContextCreate(
             return ptr::null_mut();
         }
         // SAFETY: group is a newly created reference and is released exactly once.
-        let context =
-            unsafe { super::javascript::JSGlobalContextCreateInGroup(group, global_object_class) };
+        let context = unsafe {
+            super::javascript::JSGlobalContextCreateInGroup(group, global_object_class.cast())
+        };
         unsafe { super::javascript::JSContextGroupRelease(group) };
         context
     })
@@ -136,9 +258,7 @@ pub extern "C" fn JSValueMakeNull(ctx: JSContextRef) -> JSValueRef {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn JSValueMakeBoolean(ctx: JSContextRef, value: bool) -> JSValueRef {
-    make_value(ctx, |_| {
-        if value { qjs::JS_TRUE } else { qjs::JS_FALSE }
-    })
+    make_value(ctx, |_| if value { qjs::JS_TRUE } else { qjs::JS_FALSE })
 }
 
 #[unsafe(no_mangle)]
@@ -212,17 +332,15 @@ pub unsafe extern "C" fn JSValueMakeFromJSONString(
 }
 
 /// # Safety
-/// `ctx` must be live. `js_class` is intentionally ignored.
+/// `ctx` must be live. A non-null class must have been created by JSClassCreate.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JSObjectMake(
     ctx: JSContextRef,
-    _js_class: *mut c_void,
+    js_class: crate::javascript_class::JSClassRef,
     data: *mut c_void,
 ) -> JSObjectRef {
-    let object = make_value(ctx, |global| {
-        // SAFETY: creates an ordinary object in this context.
-        unsafe { qjs::JS_NewObject(raw_context(global)) }
-    });
+    // SAFETY: the standard ABI carries the class handle directly.
+    let object = unsafe { crate::javascript_class::NeoJSObjectMakeWithClass(ctx, js_class, data) };
     if !object.is_null() {
         // SAFETY: object was just created by this function.
         unsafe { JSObjectSetPrivate(object, data) };
@@ -419,13 +537,23 @@ pub unsafe extern "C" fn JSGarbageCollect(ctx: JSContextRef) {
     }
 }
 
-/// Values are rooted for the entire context lifetime by the core adapter, so
-/// protection is deliberately idempotent rather than a second ownership count.
+/// Protect is a GC root in addition to the stable context-owned handle.
+/// Unprotect never invalidates the handle; the context releases it on teardown.
 #[unsafe(no_mangle)]
-pub extern "C" fn JSValueProtect(_ctx: JSContextRef, _value: JSValueRef) {}
+pub unsafe extern "C" fn JSValueProtect(_ctx: JSContextRef, value: JSValueRef) {
+    if let Some(value) = unsafe { value.as_mut() } {
+        if !unsafe { qjs::JS_IsUndefined(value.raw) } {
+            value.protect_count = value.protect_count.saturating_add(1);
+        }
+    }
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn JSValueUnprotect(_ctx: JSContextRef, _value: JSValueRef) {}
+pub unsafe extern "C" fn JSValueUnprotect(_ctx: JSContextRef, value: JSValueRef) {
+    if let Some(value) = unsafe { value.as_mut() } {
+        value.protect_count = value.protect_count.saturating_sub(1);
+    }
+}
 
 /// # Safety
 /// `ctx` and `value` must be live and compatible.
@@ -448,6 +576,11 @@ pub unsafe extern "C" fn JSValueGetType(_ctx: JSContextRef, value: JSValueRef) -
             JSType::String
         } else if qjs::JS_IsSymbol(value.raw) {
             JSType::Symbol
+        } else if matches!(
+            qjs::JS_VALUE_GET_TAG(value.raw),
+            qjs::JS_TAG_BIG_INT | qjs::JS_TAG_SHORT_BIG_INT
+        ) {
+            JSType::BigInt
         } else {
             JSType::Object
         }
@@ -465,9 +598,37 @@ pub unsafe extern "C" fn JSValueIsSymbol(_ctx: JSContextRef, value: JSValueRef) 
 /// # Safety
 /// `ctx` and `value` must be live and compatible.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn JSValueIsArray(_ctx: JSContextRef, value: JSValueRef) -> bool {
-    // SAFETY: null is handled and QuickJS checks the object's class/proxy.
-    unsafe { value_ref(value) }.is_some_and(|value| unsafe { qjs::JS_IsArray(value.raw) })
+pub unsafe extern "C" fn JSValueIsArray(ctx: JSContextRef, value: JSValueRef) -> bool {
+    let (Some(global), Some(value)) = (unsafe { context_ref(ctx) }, unsafe { value_ref(value) })
+    else {
+        return false;
+    };
+    let ctx = raw_context(global);
+    // SAFETY: every value inspected below is owned, including the initial duplicate
+    // and each reference returned by JS_GetProxyTarget (which internally duplicates).
+    let mut current = unsafe { qjs::JS_DupValue(ctx, value.raw) };
+    let mut result = false;
+    // QuickJS's public JS_IsArray checks the concrete class; unwrap proxies to
+    // match JavaScriptCore and Array.isArray semantics for proxy targets.
+    for _ in 0..1024 {
+        if unsafe { qjs::JS_IsArray(current) } {
+            result = true;
+            break;
+        }
+        if !unsafe { qjs::JS_IsProxy(current) } {
+            break;
+        }
+        let target = unsafe { qjs::JS_GetProxyTarget(ctx, current) };
+        unsafe { qjs::JS_FreeValue(ctx, current) };
+        if unsafe { qjs::JS_IsException(target) } {
+            free_pending_exception(global);
+            return false;
+        }
+        current = target;
+    }
+    // SAFETY: releases whichever owned initial value or proxy target remains.
+    unsafe { qjs::JS_FreeValue(ctx, current) };
+    result
 }
 
 /// # Safety
@@ -603,7 +764,9 @@ pub unsafe extern "C" fn JSValueCreateJSONString(
             let chars = unsafe {
                 std::slice::from_raw_parts(
                     buffer,
-                    length.try_into().expect("JSON is too long for this platform"),
+                    length
+                        .try_into()
+                        .expect("JSON is too long for this platform"),
                 )
             };
             Arc::into_raw(Arc::new(NeoJSString::from_utf16(chars))).cast_mut()
@@ -653,7 +816,11 @@ pub unsafe extern "C" fn JSObjectMakeFunction(
             parameters.push(name.text());
         }
         let name = c_string(name).map_or("", NeoJSString::text);
-        let source = format!("(function {name}({}) {{\n{}\n}})", parameters.join(","), body.text());
+        let source = format!(
+            "(function {name}({}) {{\n{}\n}})",
+            parameters.join(","),
+            body.text()
+        );
         let Some(global) = (unsafe { context_ref(ctx) }) else {
             return ptr::null_mut();
         };
@@ -663,7 +830,10 @@ pub unsafe extern "C" fn JSObjectMakeFunction(
             qjs::JS_Eval(
                 raw_context(global),
                 source.as_ptr().cast(),
-                source.len().try_into().expect("function source is too long"),
+                source
+                    .len()
+                    .try_into()
+                    .expect("function source is too long"),
                 c"function".as_ptr(),
                 qjs::JS_EVAL_TYPE_GLOBAL as c_int,
             )
@@ -673,6 +843,75 @@ pub unsafe extern "C" fn JSObjectMakeFunction(
             ptr::null_mut()
         } else {
             tracked_value(global, function)
+        }
+    })
+}
+
+/// # Safety
+/// All handles must be live and belong to `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JSObjectHasProperty(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    property_name: JSStringRef,
+) -> bool {
+    let (Some(global), Some(object)) = (unsafe { context_ref(ctx) }, unsafe { value_ref(object) })
+    else {
+        return false;
+    };
+    let Some(atom) = crate::javascript::property_atom(global, property_name) else {
+        free_pending_exception(global);
+        return false;
+    };
+    // SAFETY: object and atom belong to this live context.
+    let present = unsafe { qjs::JS_HasProperty(raw_context(global), object.raw, atom) };
+    // SAFETY: atom was created above and is no longer needed.
+    unsafe { qjs::JS_FreeAtom(raw_context(global), atom) };
+    if present < 0 {
+        // This JSC entry point has no exception out-parameter.
+        free_pending_exception(global);
+        false
+    } else {
+        present != 0
+    }
+}
+
+/// # Safety
+/// All handles must be live and belong to `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JSObjectDeleteProperty(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    property_name: JSStringRef,
+    exception: *mut JSValueRef,
+) -> bool {
+    ffi(|| {
+        clear_exception_slot(exception);
+        let (Some(global), Some(object)) =
+            (unsafe { context_ref(ctx) }, unsafe { value_ref(object) })
+        else {
+            return false;
+        };
+        let Some(atom) = crate::javascript::property_atom(global, property_name) else {
+            set_pending_exception(global, exception);
+            return false;
+        };
+        // JS_DeleteProperty also invokes registered JSClass delete callbacks.
+        let deleted = unsafe {
+            qjs::JS_DeleteProperty(
+                raw_context(global),
+                object.raw,
+                atom,
+                qjs::JS_PROP_THROW as c_int,
+            )
+        };
+        // SAFETY: atom was created above and is no longer needed.
+        unsafe { qjs::JS_FreeAtom(raw_context(global), atom) };
+        if deleted < 0 {
+            set_pending_exception(global, exception);
+            false
+        } else {
+            deleted != 0
         }
     })
 }
@@ -692,14 +931,33 @@ pub unsafe extern "C" fn JSObjectSetPrivate(object: JSObjectRef, data: *mut c_vo
     if pointer.is_null() {
         return false;
     }
-    PRIVATE_DATA.with(|private| {
+    if crate::javascript_class::set_private_data(object, data) {
+        return true;
+    }
+    let key = (value.context as usize, pointer as usize);
+    // Remove any stale association before consulting the allocator again. A
+    // null write to an object with no association must not create a WeakRef.
+    if data.is_null()
+        && ordinary_private_data(value).is_none()
+        && PRIVATE_DATA.with(|private| !private.borrow().contains_key(&key))
+    {
+        return true;
+    }
+    let previous = PRIVATE_DATA.with(|private| {
         let mut private = private.borrow_mut();
         if data.is_null() {
-            private.remove(&(pointer as usize));
+            private.remove(&key)
         } else {
-            private.insert(pointer as usize, data);
+            let weak_ref = new_weak_ref(value.context, value.raw)?;
+            private.insert(key, PrivateData { weak_ref, data })
         }
     });
+    if let Some(previous) = previous {
+        // Remove the old association before releasing its weak ref so re-entrant
+        // lookups cannot observe stale private data.
+        // SAFETY: the old association owned one WeakRef in this context.
+        unsafe { qjs::JS_FreeValue(value.context, previous.weak_ref) };
+    }
     true
 }
 
@@ -710,16 +968,8 @@ pub unsafe extern "C" fn JSObjectGetPrivate(object: JSObjectRef) -> *mut c_void 
     let Some(value) = (unsafe { value_ref(object) }) else {
         return ptr::null_mut();
     };
-    // SAFETY: the pointer representation is used only as an identity key.
-    let pointer = unsafe { qjs::JS_VALUE_GET_PTR(value.raw) };
-    if pointer.is_null() {
-        return ptr::null_mut();
+    if crate::javascript_class::is_class_object(object) {
+        return crate::javascript_class::private_data(object);
     }
-    PRIVATE_DATA.with(|private| {
-        private
-            .borrow()
-            .get(&(pointer as usize))
-            .copied()
-            .unwrap_or(ptr::null_mut())
-    })
+    ordinary_private_data(value).unwrap_or(ptr::null_mut())
 }

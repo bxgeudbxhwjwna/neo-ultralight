@@ -12,10 +12,16 @@ pub mod document;
 pub mod events;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "gpu")]
+pub mod gpu_driver;
 #[cfg(feature = "javascript")]
 pub mod javascript;
 #[cfg(feature = "javascript")]
+pub mod javascript_class;
+#[cfg(feature = "javascript")]
 pub mod javascript_java;
+#[cfg(feature = "javascript")]
+pub mod javascript_object;
 pub mod platform;
 pub mod renderer;
 pub mod string;

@@ -29,16 +29,14 @@ pub enum JSType {
     String,
     Object,
     Symbol,
+    BigInt,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JSPropertyAttributes {
-    None = 0,
-    ReadOnly = 1 << 1,
-    DontEnum = 1 << 2,
-    DontDelete = 1 << 3,
-}
+pub type JSPropertyAttributes = core::ffi::c_uint;
+pub const JS_PROPERTY_ATTRIBUTE_NONE: JSPropertyAttributes = 0;
+pub const JS_PROPERTY_ATTRIBUTE_READ_ONLY: JSPropertyAttributes = 1 << 1;
+pub const JS_PROPERTY_ATTRIBUTE_DONT_ENUM: JSPropertyAttributes = 1 << 2;
+pub const JS_PROPERTY_ATTRIBUTE_DONT_DELETE: JSPropertyAttributes = 1 << 3;
 
 pub type JSObjectCallAsFunctionCallback = Option<
     unsafe extern "C" fn(
@@ -71,7 +69,10 @@ impl NeoJSString {
         let text = String::from_utf16_lossy(chars);
         let mut bytes = text.as_bytes().to_vec();
         bytes.push(0);
-        Self { bytes, utf16: chars.to_vec() }
+        Self {
+            bytes,
+            utf16: chars.to_vec(),
+        }
     }
 
     pub(crate) fn utf16(&self) -> &[u16] {
@@ -99,18 +100,36 @@ pub struct NeoJSGlobalContext {
     // Stable Box allocations are exposed to C. Their QuickJS references are
     // released in Drop before Context and Runtime are destroyed.
     pub(crate) values: RefCell<Vec<Box<NeoJSValue>>>,
+    // JSGlobalContext names are owned independently of the caller's JSStringRef.
+    name: Option<Arc<NeoJSString>>,
 }
 
 pub struct NeoJSValue {
     pub(crate) raw: qjs::JSValue,
+    // APIs such as JSObjectGetPrivate do not receive a context. Retain the
+    // owning raw context so object side tables never search another runtime.
+    pub(crate) context: *mut qjs::JSContext,
+    // The values table owns one QuickJS reference independently of Protect.
+    // JNI wraps getters with Protect and releases that ownership in its Java
+    // collector. Keep the Box address stable even after the last Unprotect.
+    pub(crate) protect_count: usize,
 }
 
 impl Drop for NeoJSGlobalContext {
     fn drop(&mut self) {
+        crate::javascript_class::clear_class_data(self);
         crate::javascript_java::clear_private_data(self);
         let ctx = self.context.as_raw().as_ptr();
-        for value in self.values.get_mut().drain(..) {
+        // Do not hold the RefCell borrow across JS_FreeValue: a class finalizer
+        // may re-enter this API and track temporary values for its own use.
+        let values = std::mem::take(self.values.get_mut());
+        for value in values {
             // SAFETY: each table entry owns one reference in this live context.
+            unsafe { qjs::JS_FreeValue(ctx, value.raw) };
+        }
+        // Class finalizers may have tracked temporaries. Clear those before the
+        // QuickJS context is destroyed; their finalizers have already run.
+        for value in std::mem::take(self.values.get_mut()) {
             unsafe { qjs::JS_FreeValue(ctx, value.raw) };
         }
     }
@@ -132,7 +151,11 @@ pub(crate) fn raw_context(global: &NeoJSGlobalContext) -> *mut qjs::JSContext {
 
 /// Take ownership of one QuickJS value reference.
 pub(crate) fn tracked_value(global: &NeoJSGlobalContext, raw: qjs::JSValue) -> JSValueRef {
-    let mut value = Box::new(NeoJSValue { raw });
+    let mut value = Box::new(NeoJSValue {
+        raw,
+        context: raw_context(global),
+        protect_count: 0,
+    });
     let pointer = &mut *value as JSValueRef;
     global.values.borrow_mut().push(value);
     pointer
@@ -254,7 +277,7 @@ fn value_to_string(global: &NeoJSGlobalContext, value: &NeoJSValue) -> Result<St
     result
 }
 
-    /// Create a fresh independent JavaScript context. Release it with
+/// Create a fresh independent JavaScript context. Release it with
 /// `JSGlobalContextRelease`; its retained group is released automatically.
 pub fn create_context() -> *mut c_void {
     ffi(|| {
@@ -275,7 +298,14 @@ pub fn eval_string(ctx: *mut c_void, script: &str) -> Result<String, String> {
             return Err(quick_error(global));
         }
         // The tracked value owns raw and is reclaimed with the context.
-        let result = value_to_string(global, &NeoJSValue { raw });
+        let result = value_to_string(
+            global,
+            &NeoJSValue {
+                raw,
+                context: raw_context(global),
+                protect_count: 0,
+            },
+        );
         unsafe { qjs::JS_FreeValue(raw_context(global), raw) };
         result
     }))
@@ -359,6 +389,31 @@ pub unsafe extern "C" fn JSStringGetUTF8CString(
     })
 }
 
+/// # Safety
+/// Both strings must be live. Comparison preserves the exact UTF-16 sequence.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JSStringIsEqual(a: JSStringRef, b: JSStringRef) -> bool {
+    match (c_string(a), c_string(b)) {
+        (Some(a), Some(b)) => a.utf16() == b.utf16(),
+        _ => false,
+    }
+}
+
+/// # Safety
+/// `a` must be live and `b` must be a NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JSStringIsEqualToUTF8CString(a: JSStringRef, b: *const c_char) -> bool {
+    if b.is_null() {
+        return false;
+    }
+    let Some(a) = c_string(a) else {
+        return false;
+    };
+    // SAFETY: guaranteed by this function's C string contract.
+    let b = NeoJSString::new(unsafe { CStr::from_ptr(b) }.to_bytes());
+    a.utf16() == b.utf16()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn JSContextGroupCreate() -> JSContextGroupRef {
     ffi(|| {
@@ -390,11 +445,11 @@ pub unsafe extern "C" fn JSContextGroupRelease(group: JSContextGroupRef) {
 }
 
 /// # Safety
-/// `group` must be live. `global_object_class` is reserved and ignored.
+/// `group` must be live. `global_object_class` is null or a live class.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JSGlobalContextCreateInGroup(
     group: JSContextGroupRef,
-    _global_object_class: *mut c_void,
+    global_object_class: crate::javascript_class::JSClassRef,
 ) -> JSGlobalContextRef {
     ffi(|| {
         // SAFETY: guaranteed by this function's contract.
@@ -409,12 +464,18 @@ pub unsafe extern "C" fn JSGlobalContextCreateInGroup(
         unsafe { Arc::increment_strong_count(group) };
         // SAFETY: the increment above supplies the reference for this Arc.
         let group = unsafe { Arc::from_raw(group) };
-        Arc::into_raw(Arc::new(NeoJSGlobalContext {
+        let ctx = Arc::into_raw(Arc::new(NeoJSGlobalContext {
             context,
             group,
             values: RefCell::new(Vec::new()),
+            name: None,
         }))
-        .cast_mut()
+        .cast_mut();
+        if !unsafe { crate::javascript_class::install_global_class(ctx, global_object_class) } {
+            unsafe { JSGlobalContextRelease(ctx) };
+            return ptr::null_mut();
+        }
+        ctx
     })
 }
 
@@ -426,6 +487,29 @@ pub unsafe extern "C" fn JSGlobalContextRelease(ctx: JSGlobalContextRef) {
         // SAFETY: consumes one Arc reference. The final drop releases all
         // values before Context and the retained group are dropped.
         unsafe { Arc::decrement_strong_count(ctx) };
+    }
+}
+
+/// # Safety
+/// `ctx` must be live. The returned name must be released with JSStringRelease.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JSGlobalContextCopyName(ctx: JSGlobalContextRef) -> JSStringRef {
+    ffi(|| {
+        unsafe { ctx.as_ref() }.map_or(ptr::null_mut(), |global| {
+            global.name.as_ref().map_or(ptr::null_mut(), |name| {
+                Arc::into_raw(Arc::new(NeoJSString::from_utf16(name.utf16()))).cast_mut()
+            })
+        })
+    })
+}
+
+/// # Safety
+/// `ctx` must be live; `name` must be null or a live string and is copied.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JSGlobalContextSetName(ctx: JSGlobalContextRef, name: JSStringRef) {
+    if let Some(global) = unsafe { ctx.as_mut() } {
+        global.name =
+            unsafe { name.as_ref() }.map(|name| Arc::new(NeoJSString::from_utf16(name.utf16())));
     }
 }
 
@@ -605,7 +689,9 @@ pub unsafe extern "C" fn JSValueToStringCopy(
             let chars = unsafe {
                 std::slice::from_raw_parts(
                     buffer,
-                    length.try_into().expect("string is too long for this platform"),
+                    length
+                        .try_into()
+                        .expect("string is too long for this platform"),
                 )
             };
             Arc::into_raw(Arc::new(NeoJSString::from_utf16(chars))).cast_mut()
@@ -655,7 +741,10 @@ pub(crate) fn property_atom(global: &NeoJSGlobalContext, name: JSStringRef) -> O
         qjs::JS_NewStringUTF16(
             raw_ctx,
             name.utf16().as_ptr(),
-            name.utf16().len().try_into().expect("property name is too long"),
+            name.utf16()
+                .len()
+                .try_into()
+                .expect("property name is too long"),
         )
     };
     if unsafe { qjs::JS_IsException(string) } {
@@ -724,29 +813,72 @@ pub unsafe extern "C" fn JSObjectSetProperty(
             set_pending_exception(global, exception);
             return;
         };
-        // SAFETY: duplicate transfers one reference to JS_DefinePropertyValue.
-        let value = unsafe { qjs::JS_DupValue(raw_context(global), value.raw) };
-        let mut flags = 0;
-        let attributes = attributes as core::ffi::c_uint;
-        if attributes & JSPropertyAttributes::ReadOnly as core::ffi::c_uint == 0 {
-            flags |= qjs::JS_PROP_WRITABLE;
+        // Use ordinary [[Set]] so registered JSClass setters run just as they
+        // do for a JavaScript assignment. Apply C API attributes below only
+        // when this call defines a new own data property.
+        let raw_ctx = raw_context(global);
+        let had_own = unsafe { qjs::JS_GetOwnProperty(raw_ctx, ptr::null_mut(), object.raw, atom) };
+        if had_own < 0 {
+            unsafe { qjs::JS_FreeAtom(raw_ctx, atom) };
+            set_pending_exception(global, exception);
+            return;
         }
-        if attributes & JSPropertyAttributes::DontEnum as core::ffi::c_uint == 0 {
-            flags |= qjs::JS_PROP_ENUMERABLE;
+        // JS_SetProperty consumes its value reference. Keep the C handle's
+        // reference alive independently so its later use/free remains valid.
+        let assigned = unsafe { qjs::JS_DupValue(raw_ctx, value.raw) };
+        let result = unsafe { qjs::JS_SetProperty(raw_ctx, object.raw, atom, assigned) };
+        if result < 0 {
+            unsafe { qjs::JS_FreeAtom(raw_ctx, atom) };
+            set_pending_exception(global, exception);
+            return;
         }
-        if attributes & JSPropertyAttributes::DontDelete as core::ffi::c_uint == 0 {
-            flags |= qjs::JS_PROP_CONFIGURABLE;
-        }
-        // SAFETY: object and atom belong to this context; value ref is consumed.
-        let result = unsafe {
-            qjs::JS_DefinePropertyValue(
-                raw_context(global),
-                object.raw,
-                atom,
-                value,
-                flags as core::ffi::c_int,
-            )
+        let has_own = if had_own == 0 {
+            unsafe { qjs::JS_GetOwnProperty(raw_ctx, ptr::null_mut(), object.raw, atom) }
+        } else {
+            had_own
         };
+        if has_own < 0 {
+            unsafe { qjs::JS_FreeAtom(raw_ctx, atom) };
+            set_pending_exception(global, exception);
+            return;
+        }
+        if has_own == 0 {
+            // An inherited or exotic setter consumed the assignment. It must
+            // not be replaced with a new own property, especially not undefined.
+            unsafe { qjs::JS_FreeAtom(raw_ctx, atom) };
+            return;
+        }
+        if had_own == 0 {
+            let mut flags = qjs::JS_PROP_HAS_WRITABLE as core::ffi::c_int
+                | qjs::JS_PROP_HAS_ENUMERABLE as core::ffi::c_int
+                | qjs::JS_PROP_HAS_CONFIGURABLE as core::ffi::c_int;
+            if attributes & JS_PROPERTY_ATTRIBUTE_READ_ONLY == 0 {
+                flags |= qjs::JS_PROP_WRITABLE as core::ffi::c_int;
+            }
+            if attributes & JS_PROPERTY_ATTRIBUTE_DONT_ENUM == 0 {
+                flags |= qjs::JS_PROP_ENUMERABLE as core::ffi::c_int;
+            }
+            if attributes & JS_PROPERTY_ATTRIBUTE_DONT_DELETE == 0 {
+                flags |= qjs::JS_PROP_CONFIGURABLE as core::ffi::c_int;
+            }
+            // No value is supplied: this preserves the value assigned above.
+            let result = unsafe {
+                qjs::JS_DefineProperty(
+                    raw_ctx,
+                    object.raw,
+                    atom,
+                    qjs::JS_UNDEFINED,
+                    qjs::JS_UNDEFINED,
+                    qjs::JS_UNDEFINED,
+                    flags,
+                )
+            };
+            if result < 0 {
+                unsafe { qjs::JS_FreeAtom(raw_ctx, atom) };
+                set_pending_exception(global, exception);
+                return;
+            }
+        }
         // SAFETY: atom was created in this context and is no longer needed.
         unsafe { qjs::JS_FreeAtom(raw_context(global), atom) };
         if result < 0 {
@@ -805,33 +937,33 @@ impl<'js> IntoJsFunc<'js, ()> for NativeCallback {
         // have been copied. It is valid for a native callback to return one of
         // its arguments (or throw it through the exception out-parameter).
         let result = (|| {
-        if returned.is_err() {
-            // SAFETY: static format and message are valid NUL-terminated strings.
-            unsafe {
-                qjs::JS_ThrowTypeError(
-                    raw_ctx,
-                    c"%s".as_ptr(),
-                    c"native callback panicked".as_ptr(),
-                );
+            if returned.is_err() {
+                // SAFETY: static format and message are valid NUL-terminated strings.
+                unsafe {
+                    qjs::JS_ThrowTypeError(
+                        raw_ctx,
+                        c"%s".as_ptr(),
+                        c"native callback panicked".as_ptr(),
+                    );
+                }
+                return Err(Error::Exception);
             }
-            return Err(Error::Exception);
-        }
-        if !exception.is_null() {
-            // SAFETY: the callback supplied a live borrowed exception value.
-            let raw = unsafe { qjs::JS_DupValue(raw_ctx, (*exception).raw) };
-            // SAFETY: JS_Throw consumes the duplicated reference.
-            unsafe { qjs::JS_Throw(raw_ctx, raw) };
-            return Err(Error::Exception);
-        }
-        match returned.unwrap_or(ptr::null_mut()) {
-            value if value.is_null() => Ok(Value::new_undefined(quick_ctx.clone())),
-            value => {
-                // SAFETY: callback results are borrowed values in this context.
-                // Value takes ownership of the duplicate and frees it normally.
-                let raw = unsafe { qjs::JS_DupValue(raw_ctx, (*value).raw) };
-                Ok(unsafe { Value::from_raw(quick_ctx.clone(), raw) })
+            if !exception.is_null() {
+                // SAFETY: the callback supplied a live borrowed exception value.
+                let raw = unsafe { qjs::JS_DupValue(raw_ctx, (*exception).raw) };
+                // SAFETY: JS_Throw consumes the duplicated reference.
+                unsafe { qjs::JS_Throw(raw_ctx, raw) };
+                return Err(Error::Exception);
             }
-        }
+            match returned.unwrap_or(ptr::null_mut()) {
+                value if value.is_null() => Ok(Value::new_undefined(quick_ctx.clone())),
+                value => {
+                    // SAFETY: callback results are borrowed values in this context.
+                    // Value takes ownership of the duplicate and frees it normally.
+                    let raw = unsafe { qjs::JS_DupValue(raw_ctx, (*value).raw) };
+                    Ok(unsafe { Value::from_raw(quick_ctx.clone(), raw) })
+                }
+            }
         })();
         result
     }

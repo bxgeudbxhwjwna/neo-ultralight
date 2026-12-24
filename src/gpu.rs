@@ -1,9 +1,9 @@
 //! Optional GPU texture transfer support.
 //!
-//! This module deliberately does **not** implement Ultralight's `GPUDriver` and
-//! does not rasterize HTML. litehtml/tiny-skia remain the CPU renderer. The
-//! types here only provide a Direct3D 12 device and BGRA8 texture upload,
-//! readback, and access to the underlying wgpu objects for presentation code.
+//! This module deliberately does not rasterize HTML. litehtml/tiny-skia remain
+//! the CPU renderer. The types here provide a Direct3D 12 device and BGRA8
+//! texture upload/readback; `gpu_driver` builds the compatible GPUDriver ABI
+//! and texture drawing path on top of them.
 
 use core::ffi::{c_char, c_void};
 use std::error::Error;
@@ -147,6 +147,17 @@ impl GpuContext {
 
     pub fn queue(&self) -> &wgpu::Queue {
         &self.inner.queue
+    }
+
+    pub(crate) fn with_error_scope<T>(
+        &self,
+        operation: &str,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        with_error_scopes(&self.inner, operation, || {
+            f().map_err(|error| GpuError::new(GpuErrorKind::Gpu, error))
+        })
+        .map_err(|error| error.message().to_owned())
     }
 
     /// Create an uninitialized 2D `Bgra8UnormSrgb` texture.

@@ -6,12 +6,12 @@ extern "C" {
 #endif
 
 typedef struct NeoJSString* JSStringRef;
-typedef struct NeoJSContextGroup* JSContextGroupRef;
-typedef struct NeoJSGlobalContext* JSContextRef;
-typedef JSContextRef JSGlobalContextRef;
-typedef struct NeoJSValue* JSValueRef;
-typedef JSValueRef JSObjectRef;
-typedef void* JSClassRef;
+typedef const struct NeoJSContextGroup* JSContextGroupRef;
+typedef const struct NeoJSGlobalContext* JSContextRef;
+typedef struct NeoJSGlobalContext* JSGlobalContextRef;
+typedef const struct NeoJSValue* JSValueRef;
+typedef struct NeoJSValue* JSObjectRef;
+typedef struct NeoJSClass* JSClassRef;
 typedef uint16_t JSChar;
 
 typedef enum {
@@ -21,15 +21,17 @@ typedef enum {
   kJSTypeNumber,
   kJSTypeString,
   kJSTypeObject,
-  kJSTypeSymbol
+  kJSTypeSymbol,
+  kJSTypeBigInt
 } JSType;
 
-typedef enum {
+typedef unsigned JSPropertyAttributes;
+enum {
   kJSPropertyAttributeNone = 0,
   kJSPropertyAttributeReadOnly = 1 << 1,
   kJSPropertyAttributeDontEnum = 1 << 2,
   kJSPropertyAttributeDontDelete = 1 << 3
-} JSPropertyAttributes;
+};
 
 typedef JSValueRef (*JSObjectCallAsFunctionCallback)(JSContextRef ctx,
   JSObjectRef function, JSObjectRef this_object, size_t argument_count,
@@ -47,6 +49,9 @@ ULExport const JSChar* JSStringGetCharactersPtr(JSStringRef string);
 ULExport size_t JSStringGetMaximumUTF8CStringSize(JSStringRef string);
 ULExport size_t JSStringGetUTF8CString(JSStringRef string, char* buffer,
   size_t buffer_size);
+ULExport bool JSStringIsEqual(JSStringRef left, JSStringRef right);
+ULExport bool JSStringIsEqualToUTF8CString(JSStringRef string,
+  const char* buffer);
 
 ULExport JSContextGroupRef JSContextGroupCreate(void);
 ULExport JSContextGroupRef JSContextGroupRetain(JSContextGroupRef group);
@@ -56,6 +61,9 @@ ULExport JSGlobalContextRef JSGlobalContextCreateInGroup(JSContextGroupRef group
   JSClassRef global_object_class);
 ULExport JSGlobalContextRef JSGlobalContextRetain(JSGlobalContextRef ctx);
 ULExport void JSGlobalContextRelease(JSGlobalContextRef ctx);
+/* CopyName returns a new reference, or NULL if no name has been assigned. */
+ULExport JSStringRef JSGlobalContextCopyName(JSGlobalContextRef ctx);
+ULExport void JSGlobalContextSetName(JSGlobalContextRef ctx, JSStringRef name);
 /* Global context and group accessors return borrowed handles. */
 ULExport JSGlobalContextRef JSContextGetGlobalContext(JSContextRef ctx);
 ULExport JSContextGroupRef JSContextGetGroup(JSContextRef ctx);
@@ -105,7 +113,7 @@ ULExport JSStringRef JSValueCreateJSONString(JSContextRef ctx, JSValueRef value,
 ULExport void JSValueProtect(JSContextRef ctx, JSValueRef value);
 ULExport void JSValueUnprotect(JSContextRef ctx, JSValueRef value);
 
-/* JSClass callbacks are not implemented; JSObjectMake creates a plain object. */
+/* Optional JSClass definitions are declared in CAPI_JSClass.h. */
 ULExport JSObjectRef JSObjectMake(JSContextRef ctx, JSClassRef js_class,
   void* data);
 ULExport JSObjectRef JSObjectMakeArray(JSContextRef ctx, size_t argument_count,
@@ -118,9 +126,13 @@ ULExport JSObjectRef JSObjectMakeRegExp(JSContextRef ctx, size_t argument_count,
   const JSValueRef arguments[], JSValueRef* exception);
 ULExport JSValueRef JSObjectGetProperty(JSContextRef ctx, JSObjectRef object,
   JSStringRef property_name, JSValueRef* exception);
+ULExport bool JSObjectHasProperty(JSContextRef ctx, JSObjectRef object,
+  JSStringRef property_name);
 ULExport void JSObjectSetProperty(JSContextRef ctx, JSObjectRef object,
   JSStringRef property_name, JSValueRef value, JSPropertyAttributes attributes,
   JSValueRef* exception);
+ULExport bool JSObjectDeleteProperty(JSContextRef ctx, JSObjectRef object,
+  JSStringRef property_name, JSValueRef* exception);
 ULExport JSObjectRef JSObjectMakeFunction(JSContextRef ctx,
   JSStringRef name, unsigned parameter_count,
   const JSStringRef parameter_names[], JSStringRef body,

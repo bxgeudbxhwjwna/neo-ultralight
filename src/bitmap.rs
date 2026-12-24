@@ -168,22 +168,34 @@ pub unsafe extern "C" fn ulCreateBitmapFromPixels(
     if pixels.is_null() || size == 0 || !should_copy {
         return std::ptr::null_mut();
     }
-    let Some((required_row, required_size)) = checked_size(width, height, format, 1) else {
+    let Some((required_row, _)) = checked_size(width, height, format, 1) else {
         return std::ptr::null_mut();
     };
-    if row_bytes < required_row || size < required_size {
-        return std::ptr::null_mut();
-    }
     let Some((padded_row, padded_size)) = checked_size(width, height, format, row_bytes) else {
         return std::ptr::null_mut();
     };
-    if row_bytes != padded_row || size < padded_size {
+    // The last row need not include alignment padding. Never read padding that
+    // is not part of the caller's `size`-byte allocation.
+    let required_size = (padded_size - row_bytes as usize)
+        .checked_add(required_row as usize)
+        .expect("validated bitmap size");
+    if row_bytes < required_row || row_bytes != padded_row || size < required_size {
         return std::ptr::null_mut();
     }
-    // SAFETY: Caller guarantees `size` readable bytes; this function deep-copies them.
-    let source = unsafe { std::slice::from_raw_parts(pixels.cast::<u8>(), padded_size) };
+    // SAFETY: Caller guarantees `size` readable bytes; the destination owns
+    // padding beyond the source's last row and we leave it zero initialized.
+    let source = unsafe { std::slice::from_raw_parts(pixels.cast::<u8>(), required_size) };
     let mut bitmap = Bitmap::new(width, height, format, row_bytes).unwrap();
-    bitmap.pixels.copy_from_slice(source);
+    let rows = height.div_ceil(info(format).block_height) as usize;
+    for row in 0..rows {
+        let offset = row * row_bytes as usize;
+        let length = if row + 1 == rows {
+            required_row as usize
+        } else {
+            row_bytes as usize
+        };
+        bitmap.pixels[offset..offset + length].copy_from_slice(&source[offset..offset + length]);
+    }
     owned(bitmap)
 }
 /// # Safety
@@ -466,6 +478,12 @@ impl BitmapSurface {
             owner: std::ptr::null_mut(),
         })
     }
+    /// Own the upload bytes before any external GPUDriver callback can resize
+    /// the View and replace this surface's allocation.
+    pub(crate) fn copy_pixels(&self) -> Vec<u8> {
+        self.bitmap.pixels.clone()
+    }
+
     pub(crate) fn replace_pixels(&mut self, pixels: &[u8]) {
         for y in 0..self.bitmap.height as usize {
             let start = y * self.bitmap.row_bytes as usize;
@@ -510,7 +528,12 @@ pub unsafe extern "C" fn ulSurfaceUnlockPixels(_surface: ULSurface) {}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ulSurfaceResize(surface: ULSurface, width: u32, height: u32) {
     if let Some(s) = unsafe { surface.as_mut() } {
-        if let Some(new) = Bitmap::new(width, height, ULBitmapFormat::Bgra8UnormSrgb, 1) {
+        if !s.owner.is_null() {
+            // SAFETY: A View owns its Surface for its entire lifetime. Route
+            // resizing through the owner so rendering cannot target a bitmap
+            // with dimensions different from the View.
+            unsafe { crate::view::ulViewResize(s.owner, width, height) };
+        } else if let Some(new) = Bitmap::new(width, height, ULBitmapFormat::Bgra8UnormSrgb, 1) {
             s.bitmap = Box::new(new);
         }
     }

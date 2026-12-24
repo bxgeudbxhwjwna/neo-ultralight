@@ -1,9 +1,9 @@
 //! Renderer, browsing-session, and View C API.
 //!
-//! The temporary document backend is deliberately small: it extracts text and
-//! a title, recognizes a handful of colors, and paints a simple block layout.
-//! It is not a complete HTML/CSS engine. JavaScript is supplied by an optional
-//! public hook rather than by a dependency on the `javascript` module.
+//! The default document backend uses litehtml for layout and tiny-skia for CPU
+//! rasterization. Disabling `html` retains a deliberately small block-layout
+//! fallback; it is not a complete HTML/CSS engine. JavaScript is supplied by an
+//! optional public hook rather than by a dependency on the `javascript` module.
 use crate::bitmap::BitmapSurface;
 use crate::config::{Config, ViewConfig};
 use crate::events::KeyEvent;
@@ -145,15 +145,34 @@ impl Renderer {
         }
     }
 
-    fn render(&mut self, only: Option<&[ULView]>) {
-        for &view in &self.views {
+    fn render(this: ULRenderer, only: Option<&[ULView]>) {
+        // Re-read the child list after every paint. GPUDriver/logger callbacks
+        // may destroy this View, a sibling, or the Renderer itself.
+        let mut index = 0;
+        loop {
+            let Some(renderer) = (unsafe { this.as_ref() }) else {
+                return;
+            };
+            if renderer.destroy_pending {
+                return;
+            }
+            let Some(&view) = renderer.views.get(index) else {
+                return;
+            };
             if view.is_null() || only.is_some_and(|views| !views.contains(&view)) {
+                index += 1;
                 continue;
             }
-            // SAFETY: Views are inserted into this list immediately after their
-            // Box allocation and removed by View::drop before deallocation.
-            if let Some(view) = unsafe { view.as_mut() } {
-                view.paint();
+            // A removed View keeps the current list index; a live one advances.
+            let before = view;
+            View::paint(view);
+            if unsafe { this.as_ref() }.is_some_and(|renderer| {
+                renderer
+                    .views
+                    .get(index)
+                    .is_some_and(|entry| *entry == before)
+            }) {
+                index += 1;
             }
         }
     }
@@ -171,12 +190,25 @@ impl Drop for Renderer {
             // SAFETY: Every non-null entry was allocated by ulCreateView.
             unsafe { drop(Box::from_raw(view)) };
         }
-        if let Ok(mut tasks) = self.tasks.lock() {
-            for mut task in tasks.drain(..) {
-                if let Some(destroy) = task.destroy.take() {
-                    // SAFETY: An abandoned task still owns its user data.
-                    unsafe { destroy(task.user_data) };
+        // Never invoke host destructors while holding the queue lock: a
+        // destructor may post another task. Drain repeatedly so those tasks
+        // also release their user data before the Renderer allocation dies.
+        loop {
+            let tasks = self
+                .tasks
+                .lock()
+                .map(|mut tasks| tasks.drain(..).collect::<Vec<_>>());
+            match tasks {
+                Ok(tasks) if tasks.is_empty() => break,
+                Ok(tasks) => {
+                    for mut task in tasks {
+                        if let Some(destroy) = task.destroy.take() {
+                            // SAFETY: An abandoned task still owns its user data.
+                            unsafe { destroy(task.user_data) };
+                        }
+                    }
                 }
+                Err(_) => break,
             }
         }
     }
@@ -232,6 +264,7 @@ struct HistoryEntry {
     title: String,
 }
 
+#[cfg(not(feature = "html"))]
 #[derive(Clone, Copy)]
 struct Block {
     text_start: usize,
@@ -240,6 +273,7 @@ struct Block {
     preformatted: bool,
 }
 
+#[cfg(not(feature = "html"))]
 struct Document {
     title: String,
     text: String,
@@ -275,6 +309,8 @@ pub struct View {
     mouse_y: i32,
     mouse_down: bool,
     render_target: ULRenderTarget,
+    #[cfg(feature = "gpu")]
+    gpu_driver_generation: u64,
     javascript_hook: Option<JavaScriptHook>,
     #[cfg(feature = "javascript")]
     js_context: crate::javascript::JSGlobalContextRef,
@@ -283,7 +319,6 @@ pub struct View {
     destroying: bool,
     operation_depth: u32,
     navigation_generation: u64,
-    retired_callbacks: Vec<Callback>,
     borrowed_url: ULString,
     borrowed_title: ULString,
     borrowed_script_result: ULString,
@@ -313,6 +348,9 @@ pub struct View {
     download_finish: Callback,
     download_fail: Callback,
     network_request: Callback,
+    // Dropped after every callback slot: their destructors may reject a new
+    // registration, but must never access an already-destroyed retirement list.
+    retired_callbacks: Vec<Callback>,
 }
 
 impl View {
@@ -321,34 +359,103 @@ impl View {
         self.javascript_hook = hook;
     }
 
-    fn paint(&mut self) {
-        if !self.visible || !self.needs_paint {
+    fn paint(this: ULView) {
+        // Host callbacks (GPUDriver, logger and listeners) may re-enter Render.
+        // Do not create a second mutable borrow while this View is active.
+        if unsafe { this.as_ref() }
+            .is_none_or(|view| view.operation_depth != 0 || view.destroy_pending || view.destroying)
+        {
             return;
         }
+        let Some(view) = (unsafe { this.as_mut() }) else {
+            return;
+        };
+        view.operation_depth += 1;
+        let renderer = view.renderer;
+        if let Some(renderer) = unsafe { renderer.as_mut() } {
+            renderer.operation_depth += 1;
+        }
+        Self::paint_inner(this);
+        finish_view_operation(this);
+        if let Some(renderer) = unsafe { renderer.as_mut() } {
+            renderer.operation_depth = renderer.operation_depth.saturating_sub(1);
+        }
+        finish_renderer_operation(renderer);
+    }
+
+    fn paint_inner(this: ULView) {
+        // Destruction is deferred by `paint`, so callback-driven destruction
+        // cannot invalidate this reference before `paint_inner` returns.
+        let this_ref = unsafe { &mut *this };
+        if !this_ref.visible || !this_ref.needs_paint {
+            return;
+        }
+        let generation = this_ref.navigation_generation;
+        let view = this_ref;
         #[cfg(feature = "html")]
-        let pixels = self.document.as_mut().and_then(|document| {
-            document.render(self.width, self.height, self.scroll_x, self.scroll_y)
+        let pixels = view.document.as_mut().and_then(|document| {
+            document.render(view.width, view.height, view.scroll_x, view.scroll_y)
         });
         #[cfg(not(feature = "html"))]
         let pixels = {
-            let mut document = parse_document(&self.html, self.config.background_color);
+            let mut document = parse_document(&view.html, view.config.background_color);
             document.background = document.background.or(Some(rgba_from_config(
-                self.config.background_color,
-                self.config.is_transparent,
+                view.config.background_color,
+                view.config.is_transparent,
             )));
             Some(rasterize(
                 &document,
-                self.width,
-                self.height,
-                self.config.font_size_default,
-                self.scroll_x,
-                self.scroll_y,
+                view.width,
+                view.height,
+                view.config.font_size_default,
+                view.scroll_x,
+                view.scroll_y,
             ))
         };
         if let Some(pixels) = pixels {
-            self.surface.replace_pixels(&pixels);
+            view.surface.replace_pixels(&pixels);
+        } else {
+            // A document that could not be created or rendered did not produce
+            // a replacement frame. Keep the previous pixels and dirty state.
+            return;
         }
-        self.needs_paint = false;
+        #[cfg(feature = "gpu")]
+        if view.config.is_accelerated {
+            // A GPUDriver callback may synchronously resize this View. Keep an
+            // independent snapshot so no callback can invalidate upload bytes.
+            let pixels = view.surface.copy_pixels();
+            let row_bytes = view.surface.bitmap.row_bytes as usize;
+            let target = crate::gpu_driver::render_cpu_view(
+                this,
+                view.width,
+                view.height,
+                &pixels,
+                row_bytes,
+            );
+            // End the previous borrow before invoking the host. Re-acquire it
+            // afterwards: callbacks may resize, navigate or destroy this View.
+            let succeeded = match target {
+                Ok(target) => {
+                    let view = unsafe { &mut *this };
+                    view.gpu_driver_generation = crate::gpu_driver::generation();
+                    view.render_target = target;
+                    true
+                }
+                Err(error) => {
+                    let view = unsafe { &mut *this };
+                    view.render_target.is_empty = true;
+                    crate::platform::log(1, &error);
+                    false
+                }
+            };
+            // A nested navigation or resize must be painted by a later render.
+            if !succeeded || unsafe { &*this }.navigation_generation != generation {
+                return;
+            }
+        }
+        if unsafe { &*this }.navigation_generation == generation {
+            unsafe { &mut *this }.needs_paint = false;
+        }
     }
 
     fn set_title(this: ULView, title: String) {
@@ -358,12 +465,16 @@ impl View {
         }
         view.title = title;
         let borrowed = owned_string(&view.title);
-        invoke_callback(this, |view| &view.change_title, |call| {
-            // SAFETY: The erased pointer has TextCallback's registered ABI.
-            let callback: TextCallback = unsafe { std::mem::transmute(call.function) };
-            // SAFETY: Registration guarantees the matching callback/user-data pair.
-            unsafe { callback(call.user_data, this, borrowed) };
-        });
+        invoke_callback(
+            this,
+            |view| &view.change_title,
+            |call| {
+                // SAFETY: The erased pointer has TextCallback's registered ABI.
+                let callback: TextCallback = unsafe { std::mem::transmute(call.function) };
+                // SAFETY: Registration guarantees the matching callback/user-data pair.
+                unsafe { callback(call.user_data, this, borrowed) };
+            },
+        );
         // Callback arguments have an independent lifetime from getter strings.
         unsafe { crate::string::ulDestroyString(borrowed) };
     }
@@ -375,12 +486,16 @@ impl View {
         }
         view.url = url;
         let borrowed = owned_string(&view.url);
-        invoke_callback(this, |view| &view.change_url, |call| {
-            // SAFETY: The erased pointer has TextCallback's registered ABI.
-            let callback: TextCallback = unsafe { std::mem::transmute(call.function) };
-            // SAFETY: Registration guarantees the matching callback/user-data pair.
-            unsafe { callback(call.user_data, this, borrowed) };
-        });
+        invoke_callback(
+            this,
+            |view| &view.change_url,
+            |call| {
+                // SAFETY: The erased pointer has TextCallback's registered ABI.
+                let callback: TextCallback = unsafe { std::mem::transmute(call.function) };
+                // SAFETY: Registration guarantees the matching callback/user-data pair.
+                unsafe { callback(call.user_data, this, borrowed) };
+            },
+        );
         // SAFETY: This temporary callback argument is owned by us.
         unsafe { crate::string::ulDestroyString(borrowed) };
     }
@@ -442,7 +557,11 @@ impl View {
         // SAFETY: Checked immediately after the external callback returned.
         let view = unsafe { &mut *this };
         #[cfg(feature = "html")]
-        let title = view.document.as_ref().map(|document| document.title.clone()).unwrap_or_default();
+        let title = view
+            .document
+            .as_ref()
+            .map(|document| document.title.clone())
+            .unwrap_or_default();
         #[cfg(not(feature = "html"))]
         let title = parse_document(&view.html, view.config.background_color).title;
         View::set_title(this, title.clone());
@@ -455,20 +574,24 @@ impl View {
             if let Some(entry) = view.history.get_mut(view.history_index) {
                 entry.title = title;
             }
-            invoke_callback(this, |view| &view.update_history, |call| {
-                // SAFETY: The erased pointer has ViewCallback's registered ABI.
-                let callback: ViewCallback = unsafe { std::mem::transmute(call.function) };
-                // SAFETY: Registration guarantees this callback/user-data pair.
-                unsafe { callback(call.user_data, this) };
-            });
+            invoke_callback(
+                this,
+                |view| &view.update_history,
+                |call| {
+                    // SAFETY: The erased pointer has ViewCallback's registered ABI.
+                    let callback: ViewCallback = unsafe { std::mem::transmute(call.function) };
+                    // SAFETY: Registration guarantees this callback/user-data pair.
+                    unsafe { callback(call.user_data, this) };
+                },
+            );
         }
         if !navigation_current(this, generation) {
             return;
         }
         // SAFETY: Checked immediately after the external callback returned.
-    #[cfg(not(feature = "html"))]
-    let view = unsafe { &mut *this };
-    View::notify_load(this, |view| &view.dom_ready, &url);
+        #[cfg(not(feature = "html"))]
+        let view = unsafe { &mut *this };
+        View::notify_load(this, |view| &view.dom_ready, &url);
         if !navigation_current(this, generation) {
             return;
         }
@@ -482,15 +605,19 @@ impl View {
         // SAFETY: Checked immediately after the external callback returned.
         let view = unsafe { &mut *this };
         view.settled = true;
-        invoke_callback(this, |view| &view.page_settled, |call| {
-            let url = borrowed_copy(&url);
-            // SAFETY: The erased pointer has SettledCallback's registered ABI.
-            let callback: SettledCallback = unsafe { std::mem::transmute(call.function) };
-            // SAFETY: Registration guarantees this callback/user-data pair.
-            unsafe { callback(call.user_data, this, url) };
-            // SAFETY: This temporary callback argument is owned by us.
-            unsafe { crate::string::ulDestroyString(url) };
-        });
+        invoke_callback(
+            this,
+            |view| &view.page_settled,
+            |call| {
+                let url = borrowed_copy(&url);
+                // SAFETY: The erased pointer has SettledCallback's registered ABI.
+                let callback: SettledCallback = unsafe { std::mem::transmute(call.function) };
+                // SAFETY: Registration guarantees this callback/user-data pair.
+                unsafe { callback(call.user_data, this, url) };
+                // SAFETY: This temporary callback argument is owned by us.
+                unsafe { crate::string::ulDestroyString(url) };
+            },
+        );
     }
 
     fn navigate_history(this: ULView, offset: i32) {
@@ -515,13 +642,19 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         self.destroying = true;
-        // SAFETY: `renderer` is live while this owned View is destroyed.
+        // Detach this handle before invoking a host GPUDriver. A destroy
+        // callback may destroy the Renderer, which must not reclaim this View
+        // again while its destructor is still running.
         if let Some(renderer) = unsafe { self.renderer.as_mut() } {
             renderer.views.retain(|entry| *entry != self as *mut View);
         }
-        self.retired_callbacks.clear();
+        #[cfg(feature = "gpu")]
+        crate::gpu_driver::destroy_cpu_view(self);
+        drop(std::mem::take(&mut self.retired_callbacks));
         #[cfg(feature = "javascript")]
-        unsafe { crate::javascript::JSGlobalContextRelease(self.js_context) };
+        unsafe {
+            crate::javascript::JSGlobalContextRelease(self.js_context)
+        };
         // SAFETY: All callback slots own one registration. Drop them before
         // returning the View allocation to the allocator.
         unsafe {
@@ -555,16 +688,16 @@ fn invoke_callback(
 }
 
 fn navigation_current(this: ULView, generation: u64) -> bool {
-    unsafe { this.as_ref() }.is_some_and(|view| {
-        !view.destroy_pending && view.navigation_generation == generation
-    })
+    unsafe { this.as_ref() }
+        .is_some_and(|view| !view.destroy_pending && view.navigation_generation == generation)
 }
 
 fn finish_renderer_operation(renderer: ULRenderer) {
     let Some(renderer_ref) = (unsafe { renderer.as_mut() }) else {
         return;
     };
-    if !renderer_ref.destroy_pending || renderer_ref.destroying || renderer_ref.operation_depth != 0 {
+    if !renderer_ref.destroy_pending || renderer_ref.destroying || renderer_ref.operation_depth != 0
+    {
         return;
     }
     // Prevent callback/user-data destructors from recursively destroying this
@@ -572,13 +705,14 @@ fn finish_renderer_operation(renderer: ULRenderer) {
     // after every drop: external destructors may remove another quiescent View.
     renderer_ref.destroying = true;
     loop {
-        let Some(view) = (unsafe { renderer.as_ref() })
-            .and_then(|renderer| renderer.views.first().copied())
+        let Some(view) =
+            (unsafe { renderer.as_ref() }).and_then(|renderer| renderer.views.first().copied())
         else {
             break;
         };
-        let quiescent = unsafe { view.as_ref() }
-            .is_some_and(|view| view.operation_depth == 0 && view.callback_depth == 0);
+        let quiescent = unsafe { view.as_ref() }.is_some_and(|view| {
+            view.operation_depth == 0 && view.callback_depth == 0 && !view.destroying
+        });
         if !quiescent {
             // The active View's outer finish_view_operation will resume this.
             unsafe { (*renderer).destroying = false };
@@ -616,12 +750,23 @@ fn finish_view_operation(this: ULView) {
         return;
     };
     view.operation_depth = view.operation_depth.saturating_sub(1);
-    if view.callback_depth == 0 && view.operation_depth == 0 && !view.destroying {
-        // A retired registration stays alive until its active C callback and
-        // outer API operation have both returned. Destructors may re-enter the
-        // API, so detach the list and do not retain a reference across drops.
-        let retired = std::mem::take(&mut view.retired_callbacks);
-        drop(retired);
+    let drain_retired = view.callback_depth == 0
+        && view.operation_depth == 0
+        && !view.destroying
+        && !view.retired_callbacks.is_empty();
+    if drain_retired {
+        // User-data destructors can destroy this View or register replacements.
+        // Keep it alive across every such call, and drain replacements as well.
+        unsafe { (*this).operation_depth += 1 };
+        loop {
+            let retired = std::mem::take(&mut unsafe { &mut *this }.retired_callbacks);
+            if retired.is_empty() {
+                break;
+            }
+            drop(retired);
+        }
+        finish_view_operation(this);
+        return;
     }
     let can_destroy = unsafe { this.as_ref() }.is_some_and(|view| {
         view.destroy_pending
@@ -700,6 +845,15 @@ pub unsafe extern "C" fn ulUpdate(renderer: ULRenderer) {
         *tasks = waiting;
     }
     for mut task in ready {
+        // Destruction cancels the rest of this batch, but every transferred
+        // user-data ownership is still released exactly once.
+        if unsafe { renderer.as_ref() }.is_none_or(|renderer| renderer.destroy_pending) {
+            if let Some(destroy) = task.destroy.take() {
+                // SAFETY: the cancelled task still owns its user data.
+                unsafe { destroy(task.user_data) };
+            }
+            continue;
+        }
         if let Some(function) = task.function {
             // SAFETY: The task and user data were registered as a pair.
             unsafe { function(task.user_data) };
@@ -782,9 +936,16 @@ pub unsafe extern "C" fn ulRendererGetDisplayUsesCustomClock(
 /// `renderer` and all registered views must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ulRender(renderer: ULRenderer) {
-    if let Some(renderer) = unsafe { renderer.as_mut() } {
-        renderer.render(None);
-    }
+    crate::ffi(|| {
+        if let Some(renderer_ref) = unsafe { renderer.as_mut() } {
+            renderer_ref.operation_depth += 1;
+            Renderer::render(renderer, None);
+            if let Some(renderer_ref) = unsafe { renderer.as_mut() } {
+                renderer_ref.operation_depth = renderer_ref.operation_depth.saturating_sub(1);
+            }
+            finish_renderer_operation(renderer);
+        }
+    });
 }
 
 fn post_task(
@@ -872,18 +1033,25 @@ pub unsafe extern "C" fn ulRenderOnly(
     view_array: *mut ULView,
     view_array_len: u32,
 ) {
-    if view_array_len > 0 && view_array.is_null() {
-        return;
-    }
-    // SAFETY: The caller supplied an array with this many readable handles.
-    let views = if view_array_len == 0 {
-        &[][..]
-    } else {
-        unsafe { std::slice::from_raw_parts(view_array, view_array_len as usize) }
-    };
-    if let Some(renderer) = unsafe { renderer.as_mut() } {
-        renderer.render(Some(views));
-    }
+    crate::ffi(|| {
+        if view_array_len > 0 && view_array.is_null() {
+            return;
+        }
+        // SAFETY: The caller supplied an array with this many readable handles.
+        let views = if view_array_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(view_array, view_array_len as usize) }
+        };
+        if let Some(renderer_ref) = unsafe { renderer.as_mut() } {
+            renderer_ref.operation_depth += 1;
+            Renderer::render(renderer, Some(views));
+            if let Some(renderer_ref) = unsafe { renderer.as_mut() } {
+                renderer_ref.operation_depth = renderer_ref.operation_depth.saturating_sub(1);
+            }
+            finish_renderer_operation(renderer);
+        }
+    });
 }
 
 /// # Safety
@@ -1040,6 +1208,8 @@ pub unsafe extern "C" fn ulCreateView(
             render_buffer_id: 0,
             ..Default::default()
         },
+        #[cfg(feature = "gpu")]
+        gpu_driver_generation: crate::gpu_driver::generation(),
         config,
         surface: Box::new(surface),
         html: String::new(),
@@ -1069,7 +1239,6 @@ pub unsafe extern "C" fn ulCreateView(
         destroying: false,
         operation_depth: 0,
         navigation_generation: 0,
-        retired_callbacks: Vec::new(),
         borrowed_url: ptr::null_mut(),
         borrowed_title: ptr::null_mut(),
         borrowed_script_result: ptr::null_mut(),
@@ -1099,9 +1268,17 @@ pub unsafe extern "C" fn ulCreateView(
         download_finish: Callback::empty(),
         download_fail: Callback::empty(),
         network_request: Callback::empty(),
+        retired_callbacks: Vec::new(),
     });
     let view = Box::into_raw(view);
     unsafe { (*view).surface.owner = view };
+    // Destructors may attempt to create a child while their Renderer is closing.
+    if unsafe { renderer.as_ref() }
+        .is_some_and(|renderer| renderer.destroying || renderer.destroy_pending)
+    {
+        unsafe { drop(Box::from_raw(view)) };
+        return ptr::null_mut();
+    }
     // SAFETY: Null was rejected and the renderer remains alive for View lifetime.
     if let Some(renderer) = unsafe { renderer.as_mut() } {
         renderer.views.push(view);
@@ -1144,7 +1321,17 @@ view_getters! {
     ulViewGetHeight -> u32 => |view: &View| view.height,
     ulViewGetDisplayId -> u32 => |view: &View| view.config.display_id,
     ulViewGetDeviceScale -> f64 => |view: &View| view.config.initial_device_scale,
-    ulViewIsAccelerated -> bool => |view: &View| view.config.is_accelerated,
+    ulViewIsAccelerated -> bool => |view: &View| {
+        #[cfg(feature = "gpu")]
+        {
+            view.config.is_accelerated && crate::gpu_driver::accelerated_available()
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = view;
+            false
+        }
+    },
     ulViewIsTransparent -> bool => |view: &View| view.config.is_transparent,
     ulViewIsLoading -> bool => |view: &View| view.loading,
     ulViewIsSettled -> bool => |view: &View| view.settled,
@@ -1198,11 +1385,24 @@ pub unsafe extern "C" fn ulViewSetDeviceScale(view: ULView, scale: f64) {
 }
 
 /// # Safety
-/// `view` must be live. The CPU backend returns an empty target for accelerated views.
+/// `view` must be live. An accelerated View without a live driver returns an empty target.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ulViewGetRenderTarget(view: ULView) -> ULRenderTarget {
     unsafe { view.as_ref() }.map_or_default(|view| {
-        if view.config.is_accelerated {
+        let accelerated = {
+            #[cfg(feature = "gpu")]
+            {
+                view.config.is_accelerated && crate::gpu_driver::accelerated_available()
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                false
+            }
+        };
+        #[cfg(feature = "gpu")]
+        let accelerated =
+            accelerated && view.gpu_driver_generation == crate::gpu_driver::generation();
+        if accelerated {
             view.render_target
         } else {
             ULRenderTarget {
@@ -1218,7 +1418,7 @@ pub unsafe extern "C" fn ulViewGetRenderTarget(view: ULView) -> ULRenderTarget {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ulViewGetSurface(view: ULView) -> ULSurface {
     unsafe { view.as_mut() }.map_or(ptr::null_mut(), |view| {
-        if view.config.is_accelerated {
+        if unsafe { ulViewIsAccelerated(view) } {
             ptr::null_mut()
         } else {
             &mut *view.surface
@@ -1241,32 +1441,35 @@ pub unsafe extern "C" fn ulViewLoadHTMLWithParams(
     url: ULString,
     add_to_history: bool,
 ) {
-    let (html, url) = (string(html_string), string(url));
-    if let Some(view_ref) = unsafe { view.as_mut() } {
-        view_ref.operation_depth += 1;
-        View::load(view, html, url, add_to_history);
-        finish_view_operation(view);
-    }
+    crate::ffi(|| {
+        let (html, url) = (string(html_string), string(url));
+        if let Some(view_ref) = unsafe { view.as_mut() } {
+            view_ref.operation_depth += 1;
+            View::load(view, html, url, add_to_history);
+            finish_view_operation(view);
+        }
+    });
 }
 
 /// # Safety
 /// `view` and `url_string` must be live. The URL is copied.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ulViewLoadURL(view: ULView, url_string: ULString) {
-    let url = string(url_string);
-    if let Some(view_ref) = unsafe { view.as_mut() } {
-        view_ref.operation_depth += 1;
-        // Network/file fetching is intentionally outside this minimal backend.
-        // Keep a truthful, visible placeholder instead of claiming a web load.
-        let _ = view_ref;
-        let html = format!(
-            "<html><head><title>{}</title></head><body><h1>{}</h1><p>URL loading is not available in the temporary HTML backend.</p></body></html>",
-            escape_html(&url),
-            escape_html(&url)
-        );
-        View::load(view, html, url, true);
-        finish_view_operation(view);
-    }
+    crate::ffi(|| {
+        let url = string(url_string);
+        if let Some(view_ref) = unsafe { view.as_mut() } {
+            view_ref.operation_depth += 1;
+            // Network/file fetching is intentionally outside this minimal backend.
+            // Keep a truthful, visible placeholder instead of claiming a web load.
+            let html = format!(
+                "<html><head><title>{}</title></head><body><h1>{}</h1><p>URL loading is not available in this lightweight HTML backend.</p></body></html>",
+                escape_html(&url),
+                escape_html(&url)
+            );
+            View::load(view, html, url, true);
+            finish_view_operation(view);
+        }
+    });
 }
 
 /// # Safety
@@ -1274,7 +1477,10 @@ pub unsafe extern "C" fn ulViewLoadURL(view: ULView, url_string: ULString) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ulViewResize(view: ULView, width: u32, height: u32) {
     if let Some(view) = unsafe { view.as_mut() } {
-        resize_view(view, width, height, view.config.initial_device_scale);
+        let scale = view.config.initial_device_scale;
+        view.operation_depth += 1;
+        resize_view(view, width, height, scale);
+        finish_view_operation(view);
     }
 }
 
@@ -1289,7 +1495,9 @@ pub unsafe extern "C" fn ulViewResizeWithScale(
 ) {
     if let Some(view) = unsafe { view.as_mut() } {
         if device_scale.is_finite() && device_scale > 0.0 {
+            view.operation_depth += 1;
             resize_view(view, width, height, device_scale);
+            finish_view_operation(view);
         }
     }
 }
@@ -1304,14 +1512,21 @@ fn resize_view(view: &mut View, width: u32, height: u32, scale: f64) {
         Some(surface) => surface,
         None => return,
     };
+    replacement.owner = view;
     std::mem::swap(&mut *view.surface, &mut replacement);
     view.width = width;
     view.height = height;
     view.config.initial_device_scale = scale;
-    view.render_target.width = width;
-    view.render_target.height = height;
-    view.render_target.texture_width = width;
-    view.render_target.texture_height = height;
+    #[cfg(feature = "gpu")]
+    crate::gpu_driver::destroy_cpu_view(view);
+    view.render_target = ULRenderTarget {
+        is_empty: true,
+        width,
+        height,
+        texture_width: width,
+        texture_height: height,
+        ..Default::default()
+    };
     view.needs_paint = true;
 }
 
@@ -1348,10 +1563,27 @@ pub unsafe extern "C" fn ulViewLockJSContextWithFrame(
 pub extern "C" fn ulViewUnlockJSContextWithFrame(_view: ULView, _frame: ULString) {}
 
 /// # Safety
-/// `view` must be live. No owned JavaScript context is created by the fallback backend.
+/// `view` must be live. The returned context is owned by the View.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ulViewGetJSContext(_view: ULView) -> ULJSContext {
-    ptr::null_mut()
+pub unsafe extern "C" fn ulViewGetJSContext(view: ULView) -> ULJSContext {
+    let Some(view) = (unsafe { view.as_mut() }) else {
+        return ptr::null_mut();
+    };
+    if !view.config.enable_javascript {
+        return ptr::null_mut();
+    }
+    #[cfg(feature = "javascript")]
+    {
+        if view.js_context.is_null() {
+            view.js_context = crate::javascript::create_context().cast();
+        }
+        view.js_context.cast()
+    }
+    #[cfg(not(feature = "javascript"))]
+    {
+        let _ = view;
+        ptr::null_mut()
+    }
 }
 
 /// # Safety
@@ -1393,9 +1625,13 @@ pub unsafe extern "C" fn ulViewEvaluateScriptWithFrame(
         hook(view_ref, &script)
     } else {
         #[cfg(feature = "javascript")]
-        { crate::javascript::eval_string(js_context.cast(), &script) }
+        {
+            crate::javascript::eval_string(js_context.cast(), &script)
+        }
         #[cfg(not(feature = "javascript"))]
-        { Ok(String::new()) }
+        {
+            Ok(String::new())
+        }
     };
     if unsafe { view.as_ref() }.is_none_or(|view| view.destroy_pending) {
         if !exception.is_null() {
@@ -1569,6 +1805,13 @@ fn set_callback(
     destroy: ULUserDataDestroyCallback,
 ) {
     // SAFETY: The public setter's contract requires a live mutable View or null.
+    if unsafe { view.as_ref() }.is_some_and(|view| view.destroying) {
+        if let Some(destroy) = destroy {
+            // SAFETY: A rejected registration releases transferred user data.
+            unsafe { destroy(user_data) };
+        }
+        return;
+    }
     if let Some(view) = unsafe { view.as_mut() } {
         let previous = select(view).set(function, user_data, destroy);
         if view.callback_depth != 0 || view.operation_depth != 0 || view.destroying {
@@ -1765,216 +2008,232 @@ fn escape_html(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn decode_entities(value: &str) -> String {
-    let mut result = String::with_capacity(value.len());
-    let mut rest = value;
-    while let Some(start) = rest.find('&') {
-        result.push_str(&rest[..start]);
-        let Some(end_relative) = rest[start..].find(';') else {
-            result.push_str(&rest[start..]);
-            return result;
-        };
-        let end = start + end_relative;
-        if end - start > 16 {
-            result.push('&');
-            rest = &rest[start + 1..];
-            continue;
-        }
-        let entity = &rest[start + 1..end];
-        let decoded = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" | "#39" => Some('\''),
-            "nbsp" => Some('\u{00a0}'),
-            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                u32::from_str_radix(&entity[2..], 16)
-                    .ok()
-                    .and_then(char::from_u32)
-            }
-            _ if entity.starts_with('#') => entity[1..].parse().ok().and_then(char::from_u32),
-            _ => None,
-        };
-        if let Some(decoded) = decoded {
-            result.push(decoded);
-        } else {
-            result.push_str(&rest[start..=end]);
-        }
-        rest = &rest[end + 1..];
-    }
-    result.push_str(rest);
-    result
-}
+#[cfg(not(feature = "html"))]
+mod fallback {
+    use super::*;
 
-fn tag_name(tag: &str) -> String {
-    let tag = tag
-        .trim_start_matches('<')
-        .trim_start_matches(['/', '!', '?'])
-        .trim_start();
-    let end = tag
-        .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
-        .unwrap_or(tag.len());
-    tag[..end].to_ascii_lowercase()
-}
-
-fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let lower = tag.to_ascii_lowercase();
-    let mut offset = 0;
-    while let Some(relative) = lower[offset..].find(name) {
-        let start = offset + relative;
-        let before_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
-        let after = start + name.len();
-        let after_ok = lower[after..].trim_start().starts_with('=');
-        if before_ok && after_ok {
-            let whitespace = after + lower[after..].find('=')?;
-            let value_start_relative = after + (whitespace - after) + 1;
-            let original = &tag[value_start_relative..];
-            let trimmed = original.trim_start();
-            let skipped = original.len() - trimmed.len();
-            let value_start = value_start_relative + skipped;
-            if let Some(quoted) = tag[value_start..].strip_prefix('"') {
-                let len = quoted.find('"')?;
-                return Some(&quoted[..len]);
+    fn decode_entities(value: &str) -> String {
+        let mut result = String::with_capacity(value.len());
+        let mut rest = value;
+        while let Some(start) = rest.find('&') {
+            result.push_str(&rest[..start]);
+            let Some(end_relative) = rest[start..].find(';') else {
+                result.push_str(&rest[start..]);
+                return result;
+            };
+            let end = start + end_relative;
+            if end - start > 16 {
+                result.push('&');
+                rest = &rest[start + 1..];
+                continue;
             }
-            if let Some(quoted) = tag[value_start..].strip_prefix('\'') {
-                let len = quoted.find('\'')?;
-                return Some(&quoted[..len]);
-            }
-            let unquoted = &tag[value_start..];
-            let len = unquoted
-                .find(|c: char| c.is_ascii_whitespace() || c == '>')
-                .unwrap_or(unquoted.len());
-            return Some(&unquoted[..len]);
-        }
-        offset = after;
-        if offset >= lower.len() {
-            break;
-        }
-    }
-    None
-}
-
-fn parse_color(value: &str) -> Option<[u8; 4]> {
-    let value = value.trim().to_ascii_lowercase();
-    let named = match value.as_str() {
-        "white" => Some([255, 255, 255, 255]),
-        "black" => Some([0, 0, 0, 255]),
-        "red" => Some([255, 0, 0, 255]),
-        "green" => Some([0, 128, 0, 255]),
-        "blue" => Some([0, 0, 255, 255]),
-        "yellow" => Some([255, 255, 0, 255]),
-        "gray" | "grey" => Some([128, 128, 128, 255]),
-        "lightgray" | "lightgrey" => Some([211, 211, 211, 255]),
-        "darkgray" | "darkgrey" => Some([64, 64, 64, 255]),
-        "orange" => Some([255, 165, 0, 255]),
-        "purple" => Some([128, 0, 128, 255]),
-        "transparent" => Some([0, 0, 0, 0]),
-        _ => None,
-    };
-    if named.is_some() {
-        return named;
-    }
-    if let Some(hex) = value.strip_prefix('#') {
-        let expand = |text: &str| -> Option<u8> {
-            let value = u8::from_str_radix(text, 16).ok()?;
-            if text.len() == 1 {
-                Some(value * 17)
+            let entity = &rest[start + 1..end];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" | "#39" => Some('\''),
+                "nbsp" => Some('\u{00a0}'),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..].parse().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(decoded) = decoded {
+                result.push(decoded);
             } else {
-                Some(value)
+                result.push_str(&rest[start..=end]);
             }
-        };
-        return match hex.len() {
-            3 => Some([
-                expand(&hex[0..1])?,
-                expand(&hex[1..2])?,
-                expand(&hex[2..3])?,
-                255,
-            ]),
-            4 => Some([
-                expand(&hex[0..1])?,
-                expand(&hex[1..2])?,
-                expand(&hex[2..3])?,
-                expand(&hex[3..4])?,
-            ]),
-            6 => Some([
-                expand(&hex[0..2])?,
-                expand(&hex[2..4])?,
-                expand(&hex[4..6])?,
-                255,
-            ]),
-            8 => Some([
-                expand(&hex[0..2])?,
-                expand(&hex[2..4])?,
-                expand(&hex[4..6])?,
-                expand(&hex[6..8])?,
-            ]),
+            rest = &rest[end + 1..];
+        }
+        result.push_str(rest);
+        result
+    }
+
+    fn tag_name(tag: &str) -> String {
+        let tag = tag
+            .trim_start_matches('<')
+            .trim_start_matches(['/', '!', '?'])
+            .trim_start();
+        let end = tag
+            .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .unwrap_or(tag.len());
+        tag[..end].to_ascii_lowercase()
+    }
+
+    fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+        let lower = tag.to_ascii_lowercase();
+        let mut offset = 0;
+        while let Some(relative) = lower[offset..].find(name) {
+            let start = offset + relative;
+            let before_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
+            let after = start + name.len();
+            let after_ok = lower[after..].trim_start().starts_with('=');
+            if before_ok && after_ok {
+                let whitespace = after + lower[after..].find('=')?;
+                let value_start_relative = after + (whitespace - after) + 1;
+                let original = &tag[value_start_relative..];
+                let trimmed = original.trim_start();
+                let skipped = original.len() - trimmed.len();
+                let value_start = value_start_relative + skipped;
+                if let Some(quoted) = tag[value_start..].strip_prefix('"') {
+                    let len = quoted.find('"')?;
+                    return Some(&quoted[..len]);
+                }
+                if let Some(quoted) = tag[value_start..].strip_prefix('\'') {
+                    let len = quoted.find('\'')?;
+                    return Some(&quoted[..len]);
+                }
+                let unquoted = &tag[value_start..];
+                let len = unquoted
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                    .unwrap_or(unquoted.len());
+                return Some(&unquoted[..len]);
+            }
+            offset = after;
+            if offset >= lower.len() {
+                break;
+            }
+        }
+        None
+    }
+
+    pub(super) fn parse_color(value: &str) -> Option<[u8; 4]> {
+        let value = value.trim().to_ascii_lowercase();
+        let named = match value.as_str() {
+            "white" => Some([255, 255, 255, 255]),
+            "black" => Some([0, 0, 0, 255]),
+            "red" => Some([255, 0, 0, 255]),
+            "green" => Some([0, 128, 0, 255]),
+            "blue" => Some([0, 0, 255, 255]),
+            "yellow" => Some([255, 255, 0, 255]),
+            "gray" | "grey" => Some([128, 128, 128, 255]),
+            "lightgray" | "lightgrey" => Some([211, 211, 211, 255]),
+            "darkgray" | "darkgrey" => Some([64, 64, 64, 255]),
+            "orange" => Some([255, 165, 0, 255]),
+            "purple" => Some([128, 0, 128, 255]),
+            "transparent" => Some([0, 0, 0, 0]),
             _ => None,
         };
-    }
-    if let Some(arguments) = value.strip_prefix("rgb(").and_then(|v| v.strip_suffix(')')) {
-        let channels: Vec<&str> = arguments.split(',').collect();
-        if channels.len() == 3 {
-            let mut color = [0, 0, 0, 255];
-            for (index, channel) in channels.iter().enumerate() {
-                color[index] = if let Some(percent) = channel.trim().strip_suffix('%') {
-                    (percent.trim().parse::<f32>().ok()?.clamp(0.0, 100.0) * 2.55).round() as u8
-                } else {
-                    channel.trim().parse::<u8>().ok()?
-                };
-            }
-            return Some(color);
+        if named.is_some() {
+            return named;
         }
+        if let Some(hex) = value.strip_prefix('#') {
+            let expand = |text: &str| -> Option<u8> {
+                let value = u8::from_str_radix(text, 16).ok()?;
+                if text.len() == 1 {
+                    Some(value * 17)
+                } else {
+                    Some(value)
+                }
+            };
+            return match hex.len() {
+                3 => Some([
+                    expand(&hex[0..1])?,
+                    expand(&hex[1..2])?,
+                    expand(&hex[2..3])?,
+                    255,
+                ]),
+                4 => Some([
+                    expand(&hex[0..1])?,
+                    expand(&hex[1..2])?,
+                    expand(&hex[2..3])?,
+                    expand(&hex[3..4])?,
+                ]),
+                6 => Some([
+                    expand(&hex[0..2])?,
+                    expand(&hex[2..4])?,
+                    expand(&hex[4..6])?,
+                    255,
+                ]),
+                8 => Some([
+                    expand(&hex[0..2])?,
+                    expand(&hex[2..4])?,
+                    expand(&hex[4..6])?,
+                    expand(&hex[6..8])?,
+                ]),
+                _ => None,
+            };
+        }
+        if let Some(arguments) = value.strip_prefix("rgb(").and_then(|v| v.strip_suffix(')')) {
+            let channels: Vec<&str> = arguments.split(',').collect();
+            if channels.len() == 3 {
+                let mut color = [0, 0, 0, 255];
+                for (index, channel) in channels.iter().enumerate() {
+                    color[index] = if let Some(percent) = channel.trim().strip_suffix('%') {
+                        (percent.trim().parse::<f32>().ok()?.clamp(0.0, 100.0) * 2.55).round() as u8
+                    } else {
+                        channel.trim().parse::<u8>().ok()?
+                    };
+                }
+                return Some(color);
+            }
+        }
+        None
     }
-    None
-}
 
-fn parse_background(html: &str) -> Option<[u8; 4]> {
-    let lower = html.to_ascii_lowercase();
-    let mut offset = 0;
-    while let Some(relative) = lower[offset..].find("<body") {
-        let start = offset + relative;
-        let end = lower[start..].find('>').map(|end| start + end + 1)?;
-        let tag = &html[start..end];
-        if let Some(style) = attribute(tag, "style") {
-            for declaration in style.split(';') {
-                if let Some((name, value)) = declaration.split_once(':') {
-                    let name = name.trim().to_ascii_lowercase();
-                    if matches!(name.as_str(), "background" | "background-color") {
-                        if let Some(color) = parse_color(value) {
-                            return Some(color);
+    fn parse_background(html: &str) -> Option<[u8; 4]> {
+        let lower = html.to_ascii_lowercase();
+        let mut offset = 0;
+        while let Some(relative) = lower[offset..].find("<body") {
+            let start = offset + relative;
+            let end = lower[start..].find('>').map(|end| start + end + 1)?;
+            let tag = &html[start..end];
+            if let Some(style) = attribute(tag, "style") {
+                for declaration in style.split(';') {
+                    if let Some((name, value)) = declaration.split_once(':') {
+                        let name = name.trim().to_ascii_lowercase();
+                        if matches!(name.as_str(), "background" | "background-color") {
+                            if let Some(color) = parse_color(value) {
+                                return Some(color);
+                            }
                         }
                     }
                 }
             }
+            if let Some(color) = attribute(tag, "bgcolor").and_then(parse_color) {
+                return Some(color);
+            }
+            offset = end;
+            if offset >= lower.len() {
+                break;
+            }
         }
-        if let Some(color) = attribute(tag, "bgcolor").and_then(parse_color) {
-            return Some(color);
-        }
-        offset = end;
-        if offset >= lower.len() {
-            break;
-        }
+        None
     }
-    None
-}
 
-fn parse_document(html: &str, base: ULColor) -> Document {
-    let mut title = String::new();
-    let mut text = String::new();
-    let mut blocks = Vec::new();
-    let mut stack: Vec<String> = Vec::new();
-    let mut cursor = 0;
-    let mut current_block: Option<usize> = None;
-    let mut heading_depth = 0;
-    let mut preformatted_depth = 0;
-    let mut title_start = None;
-    let mut title_end = None;
+    pub(super) fn parse_document(html: &str, base: ULColor) -> Document {
+        let mut title = String::new();
+        let mut text = String::new();
+        let mut blocks = Vec::new();
+        let mut stack: Vec<String> = Vec::new();
+        let mut cursor = 0;
+        let mut current_block: Option<usize> = None;
+        let mut heading_depth = 0;
+        let mut preformatted_depth = 0;
+        let mut title_start = None;
+        let mut title_end = None;
 
-    while cursor < html.len() {
-        let Some(relative) = html[cursor..].find('<') else {
+        while cursor < html.len() {
+            let Some(relative) = html[cursor..].find('<') else {
+                append_text(
+                    &html[cursor..],
+                    &mut stack,
+                    &mut text,
+                    &mut blocks,
+                    &mut current_block,
+                    heading_depth,
+                    preformatted_depth,
+                );
+                break;
+            };
+            let start = cursor + relative;
             append_text(
-                &html[cursor..],
+                &html[cursor..start],
                 &mut stack,
                 &mut text,
                 &mut blocks,
@@ -1982,390 +2241,384 @@ fn parse_document(html: &str, base: ULColor) -> Document {
                 heading_depth,
                 preformatted_depth,
             );
-            break;
-        };
-        let start = cursor + relative;
-        append_text(
-            &html[cursor..start],
-            &mut stack,
-            &mut text,
-            &mut blocks,
-            &mut current_block,
-            heading_depth,
-            preformatted_depth,
-        );
-        let Some(relative_end) = html[start..].find('>') else {
-            break;
-        };
-        let end = start + relative_end + 1;
-        let tag = &html[start..end];
-        let lower = tag.to_ascii_lowercase();
-        let closing = lower.starts_with("</");
-        let name = tag_name(&lower).to_string();
-        if name == "--" {
-            if let Some(comment_end) = html[start + 4..].find("-->") {
-                cursor = start + 4 + comment_end + 3;
-                continue;
+            let Some(relative_end) = html[start..].find('>') else {
+                break;
+            };
+            let end = start + relative_end + 1;
+            let tag = &html[start..end];
+            let lower = tag.to_ascii_lowercase();
+            let closing = lower.starts_with("</");
+            let name = tag_name(&lower).to_string();
+            if name == "--" {
+                if let Some(comment_end) = html[start + 4..].find("-->") {
+                    cursor = start + 4 + comment_end + 3;
+                    continue;
+                }
+                break;
             }
-            break;
+            match name.as_str() {
+                "script" | "style" | "noscript" if !closing => {
+                    let closing_tag = format!("</{name}");
+                    let remainder = html[end..].to_ascii_lowercase();
+                    cursor = remainder
+                        .find(&closing_tag)
+                        .and_then(|position| {
+                            let close_start = end + position;
+                            html[close_start..]
+                                .find('>')
+                                .map(|close_end| close_start + close_end + 1)
+                        })
+                        .unwrap_or(html.len());
+                    continue;
+                }
+                "title" if closing => {
+                    title_end = Some(start);
+                    current_block = None;
+                }
+                "title" => {
+                    title_start = Some(end);
+                    current_block = None;
+                }
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    heading_depth = if closing {
+                        heading_depth.saturating_sub(1)
+                    } else {
+                        heading_depth + 1
+                    };
+                    current_block = None;
+                }
+                "pre" => {
+                    preformatted_depth = if closing {
+                        preformatted_depth.saturating_sub(1)
+                    } else {
+                        preformatted_depth + 1
+                    };
+                    current_block = None;
+                }
+                "p" | "div" | "section" | "article" | "header" | "footer" | "li" | "ul" | "ol"
+                | "body" | "br" | "tr" | "table" | "blockquote" => current_block = None,
+                _ => {}
+            }
+            if closing {
+                if let Some(index) = stack.iter().rposition(|open| open == &name) {
+                    stack.truncate(index);
+                }
+            } else if !lower.trim_end().ends_with("/>") {
+                stack.push(name);
+            }
+            cursor = end;
         }
-        match name.as_str() {
-            "script" | "style" | "noscript" if !closing => {
-                let closing_tag = format!("</{name}");
-                let remainder = html[end..].to_ascii_lowercase();
-                cursor = remainder
-                    .find(&closing_tag)
-                    .and_then(|position| {
-                        let close_start = end + position;
-                        html[close_start..]
-                            .find('>')
-                            .map(|close_end| close_start + close_end + 1)
-                    })
-                    .unwrap_or(html.len());
-                continue;
+
+        if let (Some(start), Some(end)) = (title_start, title_end) {
+            if let Some(value) = html.get(start..end) {
+                title = decode_entities(value.trim());
             }
-            "title" if closing => {
-                title_end = Some(start);
-                current_block = None;
-            }
-            "title" => {
-                title_start = Some(end);
-                current_block = None;
-            }
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                heading_depth = if closing {
-                    heading_depth.saturating_sub(1)
-                } else {
-                    heading_depth + 1
-                };
-                current_block = None;
-            }
-            "pre" => {
-                preformatted_depth = if closing {
-                    preformatted_depth.saturating_sub(1)
-                } else {
-                    preformatted_depth + 1
-                };
-                current_block = None;
-            }
-            "p" | "div" | "section" | "article" | "header" | "footer" | "li" | "ul" | "ol"
-            | "body" | "br" | "tr" | "table" | "blockquote" => current_block = None,
-            _ => {}
         }
-        if closing {
-            if let Some(index) = stack.iter().rposition(|open| open == &name) {
-                stack.truncate(index);
+        if text.trim().is_empty() {
+            let fallback = if html.trim().is_empty() {
+                ""
+            } else {
+                html.trim()
+            };
+            if !fallback.is_empty() {
+                text = decode_entities(fallback);
             }
-        } else if !lower.trim_end().ends_with("/>") {
-            stack.push(name);
         }
-        cursor = end;
+        let base = base.to_rgba8().unwrap_or([255, 255, 255, 255]);
+        Document {
+            title,
+            text,
+            background: parse_background(html),
+            foreground: if base[0] as u16 + base[1] as u16 + (base[2] as u16) < 192 {
+                [255, 255, 255, 255]
+            } else {
+                [24, 24, 24, 255]
+            },
+            blocks,
+        }
     }
 
-    if let (Some(start), Some(end)) = (title_start, title_end) {
-        if let Some(value) = html.get(start..end) {
-            title = decode_entities(value.trim());
+    #[allow(clippy::too_many_arguments)]
+    fn append_text(
+        source: &str,
+        stack: &[String],
+        text: &mut String,
+        blocks: &mut Vec<Block>,
+        current_block: &mut Option<usize>,
+        heading_depth: usize,
+        preformatted_depth: usize,
+    ) {
+        if stack
+            .iter()
+            .any(|tag| matches!(tag.as_str(), "script" | "style" | "noscript"))
+        {
+            return;
         }
-    }
-    if text.trim().is_empty() {
-        let fallback = if html.trim().is_empty() {
-            ""
+        let decoded = decode_entities(source);
+        let normalized = if preformatted_depth > 0 {
+            decoded
         } else {
-            html.trim()
+            decoded.split_whitespace().collect::<Vec<_>>().join(" ")
         };
-        if !fallback.is_empty() {
-            text = decode_entities(fallback);
+        if normalized.trim().is_empty() {
+            return;
         }
+        if current_block.is_none() {
+            if !text.is_empty() {
+                text.push_str(if preformatted_depth > 0 { "\n" } else { "\n\n" });
+            }
+            *current_block = Some(blocks.len());
+            blocks.push(Block {
+                text_start: text.len(),
+                text_end: text.len(),
+                heading: heading_depth > 0,
+                preformatted: preformatted_depth > 0,
+            });
+        }
+        let block = &mut blocks[current_block.unwrap()];
+        if block.text_end != text.len() && !text.ends_with(char::is_whitespace) {
+            text.push(' ');
+        }
+        text.push_str(&normalized);
+        block.text_end = text.len();
     }
-    let base = base.to_rgba8().unwrap_or([255, 255, 255, 255]);
-    Document {
-        title,
-        text,
-        background: parse_background(html),
-        foreground: if base[0] as u16 + base[1] as u16 + (base[2] as u16) < 192 {
+
+    pub(super) fn rgba_from_config(color: ULColor, transparent: bool) -> [u8; 4] {
+        if transparent {
+            return [0, 0, 0, 0];
+        }
+        let color = color.to_rgba8().unwrap_or([255, 255, 255, 255]);
+        if transparent {
+            return [0, 0, 0, 0];
+        }
+        let alpha = color[3] as u32;
+        let blend = |channel: u8| -> u8 {
+            ((channel as u32 * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+        };
+        [blend(color[0]), blend(color[1]), blend(color[2]), 255]
+    }
+
+    pub(super) fn rasterize(
+        document: &Document,
+        width: u32,
+        height: u32,
+        font_size: u32,
+        scroll_x: i32,
+        scroll_y: i32,
+    ) -> Vec<u8> {
+        let base = [255, 255, 255, 255];
+        let background = document.background.unwrap_or(base);
+        let foreground = if background[3] == 0 {
+            document.foreground
+        } else if background[0] as u16 + background[1] as u16 + (background[2] as u16) < 192 {
             [255, 255, 255, 255]
         } else {
-            [24, 24, 24, 255]
-        },
-        blocks,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_text(
-    source: &str,
-    stack: &[String],
-    text: &mut String,
-    blocks: &mut Vec<Block>,
-    current_block: &mut Option<usize>,
-    heading_depth: usize,
-    preformatted_depth: usize,
-) {
-    if stack
-        .iter()
-        .any(|tag| matches!(tag.as_str(), "script" | "style" | "noscript"))
-    {
-        return;
-    }
-    let decoded = decode_entities(source);
-    let normalized = if preformatted_depth > 0 {
-        decoded
-    } else {
-        decoded.split_whitespace().collect::<Vec<_>>().join(" ")
-    };
-    if normalized.trim().is_empty() {
-        return;
-    }
-    if current_block.is_none() {
-        if !text.is_empty() {
-            text.push_str(if preformatted_depth > 0 { "\n" } else { "\n\n" });
-        }
-        *current_block = Some(blocks.len());
-        blocks.push(Block {
-            text_start: text.len(),
-            text_end: text.len(),
-            heading: heading_depth > 0,
-            preformatted: preformatted_depth > 0,
-        });
-    }
-    let block = &mut blocks[current_block.unwrap()];
-    if block.text_end != text.len() && !text.ends_with(char::is_whitespace) {
-        text.push(' ');
-    }
-    text.push_str(&normalized);
-    block.text_end = text.len();
-}
-
-fn rgba_from_config(color: ULColor, transparent: bool) -> [u8; 4] {
-    if transparent {
-        return [0, 0, 0, 0];
-    }
-    let color = color.to_rgba8().unwrap_or([255, 255, 255, 255]);
-    if transparent {
-        return [0, 0, 0, 0];
-    }
-    let alpha = color[3] as u32;
-    let blend =
-        |channel: u8| -> u8 { ((channel as u32 * alpha + 255 * (255 - alpha) + 127) / 255) as u8 };
-    [blend(color[0]), blend(color[1]), blend(color[2]), 255]
-}
-
-fn rasterize(
-    document: &Document,
-    width: u32,
-    height: u32,
-    font_size: u32,
-    scroll_x: i32,
-    scroll_y: i32,
-) -> Vec<u8> {
-    let base = [255, 255, 255, 255];
-    let background = document.background.unwrap_or(base);
-    let foreground = if background[3] == 0 {
-        document.foreground
-    } else if background[0] as u16 + background[1] as u16 + (background[2] as u16) < 192 {
-        [255, 255, 255, 255]
-    } else {
-        document.foreground
-    };
-    let mut pixels = vec![0; width as usize * height as usize * 4];
-    fill_rect(
-        &mut pixels,
-        width,
-        height,
-        0,
-        0,
-        width as i32,
-        height as i32,
-        background,
-    );
-    let margin = 16u32.min(width / 4);
-    let usable_width = width.saturating_sub(margin * 2).max(1);
-    let font_size = font_size.clamp(8, 64);
-    let normal_width = (font_size / 2).max(5);
-    let normal_height = (font_size * 7 / 8).max(8);
-    let mut y = margin as i32 - scroll_y;
-    for block in &document.blocks {
-        let Some(text) = document.text.get(block.text_start..block.text_end) else {
-            continue;
+            document.foreground
         };
-        let scale = if block.heading { 2 } else { 1 };
-        let glyph_width = normal_width * scale;
-        let glyph_height = normal_height * scale;
-        let columns = (usable_width / glyph_width.max(1)).max(1) as usize;
-        let content_width = usable_width as usize / glyph_width as usize * glyph_width as usize;
-        let block_x = margin as i32 - scroll_x;
-        let mut line_y = y;
-        for (line_index, line) in wrap_text(text, columns, block.preformatted)
-            .iter()
-            .enumerate()
-        {
-            let draw_line_y = line_y;
-            for (character_index, character) in line.chars().take(columns).enumerate() {
-                let x = block_x + (character_index * glyph_width as usize) as i32;
-                draw_glyph(
-                    &mut pixels,
-                    width,
-                    height,
-                    x,
-                    draw_line_y,
-                    glyph_width,
-                    glyph_height,
-                    character,
-                    foreground,
-                );
+        let mut pixels = vec![0; width as usize * height as usize * 4];
+        fill_rect(
+            &mut pixels,
+            width,
+            height,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            background,
+        );
+        let margin = 16u32.min(width / 4);
+        let usable_width = width.saturating_sub(margin * 2).max(1);
+        let font_size = font_size.clamp(8, 64);
+        let normal_width = (font_size / 2).max(5);
+        let normal_height = (font_size * 7 / 8).max(8);
+        let mut y = margin as i32 - scroll_y;
+        for block in &document.blocks {
+            let Some(text) = document.text.get(block.text_start..block.text_end) else {
+                continue;
+            };
+            let scale = if block.heading { 2 } else { 1 };
+            let glyph_width = normal_width * scale;
+            let glyph_height = normal_height * scale;
+            let columns = (usable_width / glyph_width.max(1)).max(1) as usize;
+            let content_width = usable_width as usize / glyph_width as usize * glyph_width as usize;
+            let block_x = margin as i32 - scroll_x;
+            let mut line_y = y;
+            for (line_index, line) in wrap_text(text, columns, block.preformatted)
+                .iter()
+                .enumerate()
+            {
+                let draw_line_y = line_y;
+                for (character_index, character) in line.chars().take(columns).enumerate() {
+                    let x = block_x + (character_index * glyph_width as usize) as i32;
+                    draw_glyph(
+                        &mut pixels,
+                        width,
+                        height,
+                        x,
+                        draw_line_y,
+                        glyph_width,
+                        glyph_height,
+                        character,
+                        foreground,
+                    );
+                }
+                line_y += (glyph_height + font_size / 2) as i32;
+                let _ = line_index;
+                if line_y > height as i32 + glyph_height as i32 {
+                    break;
+                }
             }
-            line_y += (glyph_height + font_size / 2) as i32;
-            let _ = line_index;
-            if line_y > height as i32 + glyph_height as i32 {
+            if !text.is_empty() {
+                // A restrained heading rule makes heading blocks visibly distinct.
+                if block.heading {
+                    fill_rect(
+                        &mut pixels,
+                        width,
+                        height,
+                        block_x,
+                        y - 4,
+                        (block_x + content_width as i32).max(block_x),
+                        y - 2,
+                        foreground,
+                    );
+                }
+            }
+            y = line_y + font_size as i32;
+            if y > height as i32 + font_size as i32 * 4 {
                 break;
             }
         }
-        if !text.is_empty() {
-            // A restrained heading rule makes heading blocks visibly distinct.
-            if block.heading {
-                fill_rect(
-                    &mut pixels,
-                    width,
-                    height,
-                    block_x,
-                    y - 4,
-                    (block_x + content_width as i32).max(block_x),
-                    y - 2,
-                    foreground,
-                );
-            }
-        }
-        y = line_y + font_size as i32;
-        if y > height as i32 + font_size as i32 * 4 {
-            break;
-        }
+        pixels
     }
-    pixels
-}
 
-fn wrap_text(text: &str, columns: usize, preformatted: bool) -> Vec<String> {
-    let mut lines = Vec::new();
-    for source_line in text.split('\n') {
-        if preformatted {
+    fn wrap_text(text: &str, columns: usize, preformatted: bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        for source_line in text.split('\n') {
+            if preformatted {
+                let mut current = String::new();
+                for character in source_line.chars() {
+                    current.push(character);
+                    if current.chars().count() == columns {
+                        lines.push(std::mem::take(&mut current));
+                    }
+                }
+                lines.push(current);
+                continue;
+            }
             let mut current = String::new();
-            for character in source_line.chars() {
-                current.push(character);
-                if current.chars().count() == columns {
+            let mut length = 0;
+            for word in source_line.split_whitespace() {
+                let word_length = word.chars().count();
+                if length > 0 && length + 1 + word_length > columns {
                     lines.push(std::mem::take(&mut current));
+                    length = 0;
+                }
+                if !current.is_empty() {
+                    current.push(' ');
+                    length += 1;
+                }
+                if word_length <= columns {
+                    current.push_str(word);
+                    length += word_length;
+                } else {
+                    for character in word.chars() {
+                        if length == columns {
+                            lines.push(std::mem::take(&mut current));
+                            length = 0;
+                        }
+                        current.push(character);
+                        length += 1;
+                    }
                 }
             }
             lines.push(current);
-            continue;
         }
-        let mut current = String::new();
-        let mut length = 0;
-        for word in source_line.split_whitespace() {
-            let word_length = word.chars().count();
-            if length > 0 && length + 1 + word_length > columns {
-                lines.push(std::mem::take(&mut current));
-                length = 0;
+        lines
+    }
+
+    fn fill_rect(
+        pixels: &mut [u8],
+        width: u32,
+        height: u32,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        color: [u8; 4],
+    ) {
+        let left = left.clamp(0, width as i32) as u32;
+        let right = right.clamp(0, width as i32) as u32;
+        let top = top.clamp(0, height as i32) as u32;
+        let bottom = bottom.clamp(0, height as i32) as u32;
+        if left >= right || top >= bottom {
+            return;
+        }
+        // BGRA8 with premultiplied color channels.
+        let pixel = [
+            ((color[2] as u16 * color[3] as u16 + 127) / 255) as u8,
+            ((color[1] as u16 * color[3] as u16 + 127) / 255) as u8,
+            ((color[0] as u16 * color[3] as u16 + 127) / 255) as u8,
+            color[3],
+        ];
+        for y in top..bottom {
+            for x in left..right {
+                let index = (y as usize * width as usize + x as usize) * 4;
+                pixels[index..index + 4].copy_from_slice(&pixel);
             }
-            if !current.is_empty() {
-                current.push(' ');
-                length += 1;
-            }
-            if word_length <= columns {
-                current.push_str(word);
-                length += word_length;
-            } else {
-                for character in word.chars() {
-                    if length == columns {
-                        lines.push(std::mem::take(&mut current));
-                        length = 0;
-                    }
-                    current.push(character);
-                    length += 1;
+        }
+    }
+
+    // A tiny deterministic 5x7-inspired vector/block alphabet. It provides real,
+    // legible-ish ink without a font dependency, not typographic text rendering.
+    fn draw_glyph(
+        pixels: &mut [u8],
+        width: u32,
+        height: u32,
+        x: i32,
+        y: i32,
+        glyph_width: u32,
+        glyph_height: u32,
+        character: char,
+        color: [u8; 4],
+    ) {
+        if character.is_whitespace() {
+            return;
+        }
+        let code = character.to_ascii_uppercase() as u32;
+        let rows = 7u32;
+        let columns = 5u32;
+        let cell_width = (glyph_width / columns).max(1);
+        let cell_height = (glyph_height / rows).max(1);
+        for row in 0..rows {
+            for column in 0..columns {
+                let border = row == 0 || row == rows - 1 || column == 0 || column == columns - 1;
+                let bit = ((code.rotate_left(row) >> (column % 24)) ^ code ^ row * 31) & 1 != 0;
+                let stem = column == 0 || ((code as u8).is_ascii_alphabetic() && row == 3);
+                if stem || (border && bit) || (bit && (row + column + code) % 3 == 0) {
+                    let left = x + (column * glyph_width / columns) as i32;
+                    let right = x + ((column + 1) * glyph_width / columns) as i32;
+                    let top = y + (row * glyph_height / rows) as i32;
+                    let bottom = y + ((row + 1) * glyph_height / rows) as i32;
+                    fill_rect(
+                        pixels,
+                        width,
+                        height,
+                        left,
+                        top,
+                        right.max(left + cell_width as i32),
+                        bottom.max(top + cell_height as i32),
+                        color,
+                    );
                 }
             }
         }
-        lines.push(current);
-    }
-    lines
-}
-
-fn fill_rect(
-    pixels: &mut [u8],
-    width: u32,
-    height: u32,
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-    color: [u8; 4],
-) {
-    let left = left.clamp(0, width as i32) as u32;
-    let right = right.clamp(0, width as i32) as u32;
-    let top = top.clamp(0, height as i32) as u32;
-    let bottom = bottom.clamp(0, height as i32) as u32;
-    if left >= right || top >= bottom {
-        return;
-    }
-    // BGRA8 with premultiplied color channels.
-    let pixel = [
-        ((color[2] as u16 * color[3] as u16 + 127) / 255) as u8,
-        ((color[1] as u16 * color[3] as u16 + 127) / 255) as u8,
-        ((color[0] as u16 * color[3] as u16 + 127) / 255) as u8,
-        color[3],
-    ];
-    for y in top..bottom {
-        for x in left..right {
-            let index = (y as usize * width as usize + x as usize) * 4;
-            pixels[index..index + 4].copy_from_slice(&pixel);
-        }
     }
 }
 
-// A tiny deterministic 5x7-inspired vector/block alphabet. It provides real,
-// legible-ish ink without a font dependency, not typographic text rendering.
-fn draw_glyph(
-    pixels: &mut [u8],
-    width: u32,
-    height: u32,
-    x: i32,
-    y: i32,
-    glyph_width: u32,
-    glyph_height: u32,
-    character: char,
-    color: [u8; 4],
-) {
-    if character.is_whitespace() {
-        return;
-    }
-    let code = character.to_ascii_uppercase() as u32;
-    let rows = 7u32;
-    let columns = 5u32;
-    let cell_width = (glyph_width / columns).max(1);
-    let cell_height = (glyph_height / rows).max(1);
-    for row in 0..rows {
-        for column in 0..columns {
-            let border = row == 0 || row == rows - 1 || column == 0 || column == columns - 1;
-            let bit = ((code.rotate_left(row) >> (column % 24)) ^ code ^ row * 31) & 1 != 0;
-            let stem = column == 0 || ((code as u8).is_ascii_alphabetic() && row == 3);
-            if stem || (border && bit) || (bit && (row + column + code) % 3 == 0) {
-                let left = x + (column * glyph_width / columns) as i32;
-                let right = x + ((column + 1) * glyph_width / columns) as i32;
-                let top = y + (row * glyph_height / rows) as i32;
-                let bottom = y + ((row + 1) * glyph_height / rows) as i32;
-                fill_rect(
-                    pixels,
-                    width,
-                    height,
-                    left,
-                    top,
-                    right.max(left + cell_width as i32),
-                    bottom.max(top + cell_height as i32),
-                    color,
-                );
-            }
-        }
-    }
-}
+#[cfg(not(feature = "html"))]
+use fallback::{parse_color, parse_document, rasterize, rgba_from_config};
 
+#[cfg(not(feature = "html"))]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2407,16 +2660,17 @@ mod tests {
             replacements: usize,
             destructions: usize,
         }
-        unsafe extern "C" fn replace(data: *mut c_void, view: ULView, _: u64, _: bool, _: ULString) {
+        unsafe extern "C" fn replace(
+            data: *mut c_void,
+            view: ULView,
+            _: u64,
+            _: bool,
+            _: ULString,
+        ) {
             let state = unsafe { &mut *data.cast::<State>() };
             state.replacements += 1;
             unsafe {
-                ulViewSetBeginLoadingCallback(
-                    view,
-                    Some(noop),
-                    data,
-                    None,
-                );
+                ulViewSetBeginLoadingCallback(view, Some(noop), data, None);
             }
         }
         unsafe extern "C" fn noop(_: *mut c_void, _: ULView, _: u64, _: bool, _: ULString) {}
