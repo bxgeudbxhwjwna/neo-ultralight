@@ -80,7 +80,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          export PATH="$HOME/.cargo/bin:$PATH"
+          export PATH="$(cygpath -u "$CARGO_HOME")/bin:$PATH"
           target_env="${TARGET//-/_}"
           target_upper="${target_env^^}"
           export "CC_${target_env}=$CC" "CXX_${target_env}=$CXX"
@@ -219,7 +219,7 @@ jobs:
 
   macos:
     name: macOS ${{ matrix.arch }}
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
