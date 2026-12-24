@@ -16,7 +16,7 @@
 新设备恢复、工具链准备和迁移范围见 [`MIGRATION.md`](MIGRATION.md)。安装 Rust 1.87+ 和匹配的 C/C++17 工具链后，在仓库根目录执行：
 
 ```sh
-cargo run --example smoke
+cargo run --locked --example smoke
 ```
 
 该命令实际加载 HTML/CSS、执行 QuickJS、检查 BGRA 像素并生成 `target/neo-ultralight-smoke.png`。它是离线、无窗口的可运行示例，不需要 JDK、官方 Ultralight DLL 或 DX12；可用第一个命令行参数指定其他 PNG 输出路径。

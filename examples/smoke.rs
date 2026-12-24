@@ -127,8 +127,8 @@ p { margin: 24px; }
 </body></html>"#,
     )?;
     let html = OwnedString::new(&html);
-    // SAFETY: view and html are live; the document is synchronously loaded.
-    unsafe { ulViewLoadHTML(view, html.0) };
+    // The document is synchronously loaded; the view owns its own copy.
+    ulViewLoadHTML(view, html.0);
     // SAFETY: renderer is live; one update/render cycle produces the bitmap.
     unsafe {
         ulUpdate(renderer.0);

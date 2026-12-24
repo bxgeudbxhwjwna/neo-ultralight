@@ -4,14 +4,22 @@
 
 ## 最短恢复路径
 
-1. 安装 Git、Rustup 和与 Rust GNU target 匹配的 MinGW-w64 C/C++17 工具链，并确保 `cargo`、`rustc`、C/C++ 编译器都在 `PATH` 中。默认特性会编译 litehtml 和 QuickJS，只有 Rust 编译器还不够。
-2. 将 Rust stable 的 `x86_64-pc-windows-gnu` toolchain 设为默认。当前源码要求 Rust 1.87 或更新版本。
+1. 安装 Git 和 Rustup，将 Rust stable 的 `x86_64-pc-windows-gnu` toolchain 设为默认。当前源码要求 Rust 1.87 或更新版本。
+2. 安装 **MSYS2**，打开 **MSYS2 UCRT64** 终端并安装 GNU C/C++17 工具链：
+
+   ```sh
+   pacman -S --needed mingw-w64-ucrt-x86_64-toolchain
+   x86_64-w64-mingw32-g++ --version
+   x86_64-w64-mingw32-gcc -print-file-name=libgcc_eh.a
+   ```
+
+   最后一条命令必须输出已存在文件的路径，不能只回显 `libgcc_eh.a`。普通 PowerShell 中还需把 `C:\msys64\ucrt64\bin` 加入 `PATH`；默认特性会编译 litehtml 和 QuickJS，只有 Rust 编译器还不够。旧版 w64devkit 可能缺少此链接库，不建议作为新设备的首选工具链。
 3. 在新设备配置自己的 GitHub 凭据，然后执行：
 
    ```powershell
    git clone https://github.com/bxgeudbxhwjwna/neo-ultralight.git
    cd neo-ultralight
-   cargo run --example smoke
+   cargo run --locked --example smoke
    ```
 
 成功时会输出 `PASS`、标题、JavaScript 结果 `42` 和背景像素，并生成 `target/neo-ultralight-smoke.png`。这是离线、无窗口的可执行 Demo，不依赖 JDK、DX12、网络 HTML 或官方 Ultralight DLL。可用第一个参数指定其他 PNG 输出路径。
