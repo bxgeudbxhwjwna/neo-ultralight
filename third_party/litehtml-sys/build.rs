@@ -148,14 +148,37 @@ fn build_vendored(manifest_dir: &Path, out_dir: &Path, csrc_dir: &Path) {
     println!("cargo:rustc-link-lib=static=litehtml_c");
     println!("cargo:rustc-link-lib=static=litehtml");
     println!("cargo:rustc-link-lib=static=gumbo");
-    // Link C++ standard library
-    if cfg!(target_os = "macos") {
-        println!("cargo:rustc-link-lib=c++");
-    } else {
-        println!("cargo:rustc-link-lib=stdc++");
-    }
+    // Select for the target, not the host running this build script.
+    println!("cargo:rustc-link-lib={}", cxx_standard_library());
 
     println!("cargo:rerun-if-changed={}", vendor_dir.display());
+}
+
+fn cxx_standard_library() -> &'static str {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let target_abi = env::var("CARGO_CFG_TARGET_ABI").unwrap();
+    cxx_standard_library_for(&target_os, &target_abi)
+}
+
+fn cxx_standard_library_for(target_os: &str, target_abi: &str) -> &'static str {
+    if target_os == "macos" || (target_os == "windows" && target_abi == "llvm") {
+        "c++"
+    } else {
+        "stdc++"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cxx_standard_library_for;
+
+    #[test]
+    fn selects_cpp_standard_library_for_the_target_abi() {
+        assert_eq!(cxx_standard_library_for("macos", ""), "c++");
+        assert_eq!(cxx_standard_library_for("windows", "llvm"), "c++");
+        assert_eq!(cxx_standard_library_for("windows", ""), "stdc++");
+        assert_eq!(cxx_standard_library_for("linux", ""), "stdc++");
+    }
 }
 
 /// Build against system-installed litehtml
@@ -198,12 +221,7 @@ fn build_system(out_dir: &Path, csrc_dir: &Path) {
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=static=litehtml_c");
     println!("cargo:rustc-link-lib=static=litehtml");
-    // Link C++ standard library
-    if cfg!(target_os = "macos") {
-        println!("cargo:rustc-link-lib=c++");
-    } else {
-        println!("cargo:rustc-link-lib=stdc++");
-    }
+    println!("cargo:rustc-link-lib={}", cxx_standard_library());
 }
 
 /// Search include paths for a header file, return the directory containing it

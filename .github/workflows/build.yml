@@ -1,0 +1,319 @@
+name: Build native libraries
+
+on:
+  push:
+    branches: [main]
+    tags: ['**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '10'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }}
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            target: i686-pc-windows-gnu
+            msystem: MINGW32
+            package_arch: i686
+            cc: i686-w64-mingw32-gcc
+            cxx: i686-w64-mingw32-g++
+            ar: i686-w64-mingw32-ar
+            ranlib: i686-w64-mingw32-ranlib
+          - arch: x86_64
+            target: x86_64-pc-windows-gnu
+            msystem: UCRT64
+            package_arch: ucrt-x86_64
+            cc: x86_64-w64-mingw32-gcc
+            cxx: x86_64-w64-mingw32-g++
+            ar: x86_64-w64-mingw32-ar
+            ranlib: x86_64-w64-mingw32-ranlib
+          - arch: arm64
+            target: aarch64-pc-windows-gnullvm
+            msystem: CLANGARM64
+            package_arch: clang-aarch64
+            cc: clang
+            cxx: clang++
+            ar: llvm-ar
+            ranlib: llvm-ranlib
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Install MinGW toolchain
+        uses: msys2/setup-msys2@14a59e80559fe2189346b3f70216aa641f9bb10a
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          path-type: minimal
+          install: mingw-w64-${{ matrix.package_arch }}-toolchain
+
+      - name: Build release libraries
+        shell: msys2 {0}
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+          AR: ${{ matrix.ar }}
+          RANLIB: ${{ matrix.ranlib }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          target_env="${TARGET//-/_}"
+          target_upper="${target_env^^}"
+          export "CC_${target_env}=$CC" "CXX_${target_env}=$CXX"
+          export "AR_${target_env}=$AR" "RANLIB_${target_env}=$RANLIB"
+          export "CARGO_TARGET_${target_upper}_LINKER=$CC"
+          export "CARGO_TARGET_${target_upper}_AR=$AR"
+          command -v "$CC" "$CXX" "$AR" "$RANLIB"
+          cargo build --locked --release --target "$TARGET" --features gpu
+
+      - name: Package SDK
+        shell: msys2 {0}
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: neo-ultralight-windows-${{ matrix.arch }}.zip
+        run: |
+          set -euo pipefail
+          mkdir -p dist/package/bin dist/package/lib dist/package/include
+          cp "target/$TARGET/release/neo_ultralight.dll" dist/package/bin/
+          cp "target/$TARGET/release/libneo_ultralight.dll.a" \
+             "target/$TARGET/release/libneo_ultralight.a" dist/package/lib/
+          cp -R include/. dist/package/include/
+          cp -R compat/cpp/. dist/package/include/
+          cp README.md MIGRATION.md LICENSE dist/package/
+          printf 'target=%s\ncommit=%s\nfeatures=html,javascript,gpu\n' \
+            "$TARGET" "$GITHUB_SHA" > dist/package/BUILD-INFO.txt
+          "/c/Program Files/7-Zip/7z.exe" a -tzip -mx=9 -bd \
+            "dist/$ARCHIVE" './dist/package/*'
+          (cd dist && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256")
+
+      - name: Upload Action artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: neo-ultralight-windows-${{ matrix.arch }}
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            target: i686-unknown-linux-gnu
+            prefix: i686-linux-gnu
+            packages: gcc-i686-linux-gnu g++-i686-linux-gnu
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            prefix: ''
+            packages: ''
+          - arch: armv7a
+            target: armv7-unknown-linux-gnueabihf
+            prefix: arm-linux-gnueabihf
+            packages: gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
+          - arch: armv8a
+            target: aarch64-unknown-linux-gnu
+            prefix: aarch64-linux-gnu
+            packages: gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Install C/C++ cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential ${{ matrix.packages }}
+
+      - name: Build release libraries
+        env:
+          PREFIX: ${{ matrix.prefix }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$PREFIX" ]]; then
+            CC="${PREFIX}-gcc"
+            CXX="${PREFIX}-g++"
+            AR="${PREFIX}-ar"
+            RANLIB="${PREFIX}-ranlib"
+          else
+            CC=gcc
+            CXX=g++
+            AR=ar
+            RANLIB=ranlib
+          fi
+          target_env="${TARGET//-/_}"
+          target_upper="${target_env^^}"
+          export "CC_${target_env}=$CC" "CXX_${target_env}=$CXX"
+          export "AR_${target_env}=$AR" "RANLIB_${target_env}=$RANLIB"
+          export "CARGO_TARGET_${target_upper}_LINKER=$CC"
+          export "CARGO_TARGET_${target_upper}_AR=$AR"
+          if [[ "$TARGET" == armv7-* ]]; then
+            export "CFLAGS_${target_env}=-march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard"
+            export "CXXFLAGS_${target_env}=-march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard"
+          fi
+          cargo build --locked --release --target "$TARGET"
+
+      - name: Package SDK
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: neo-ultralight-linux-${{ matrix.arch }}.tar.gz
+        run: |
+          set -euo pipefail
+          mkdir -p dist/package/lib dist/package/include
+          cp "target/$TARGET/release/libneo_ultralight.so" \
+             "target/$TARGET/release/libneo_ultralight.a" dist/package/lib/
+          cp -R include/. dist/package/include/
+          cp -R compat/cpp/. dist/package/include/
+          cp README.md MIGRATION.md LICENSE dist/package/
+          printf 'target=%s\ncommit=%s\nfeatures=html,javascript\n' \
+            "$TARGET" "$GITHUB_SHA" > dist/package/BUILD-INFO.txt
+          tar -C dist/package -czf "dist/$ARCHIVE" .
+          (cd dist && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256")
+
+      - name: Upload Action artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: neo-ultralight-linux-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: intel
+            target: x86_64-apple-darwin
+            clang_arch: x86_64
+          - arch: arm64
+            target: aarch64-apple-darwin
+            clang_arch: arm64
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Build release libraries
+        env:
+          TARGET: ${{ matrix.target }}
+          CLANG_ARCH: ${{ matrix.clang_arch }}
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          set -euo pipefail
+          target_env="${TARGET//-/_}"
+          target_upper="${target_env^^}"
+          export "CC_${target_env}=clang" "CXX_${target_env}=clang++"
+          export "AR_${target_env}=ar" "RANLIB_${target_env}=ranlib"
+          export "CFLAGS_${target_env}=-arch $CLANG_ARCH"
+          export "CXXFLAGS_${target_env}=-arch $CLANG_ARCH"
+          export "CARGO_TARGET_${target_upper}_LINKER=clang"
+          export "CARGO_TARGET_${target_upper}_RUSTFLAGS=-C link-arg=-arch -C link-arg=$CLANG_ARCH"
+          cargo build --locked --release --target "$TARGET"
+
+      - name: Package SDK
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: neo-ultralight-macos-${{ matrix.arch }}.tar.gz
+        run: |
+          set -euo pipefail
+          mkdir -p dist/package/lib dist/package/include
+          cp "target/$TARGET/release/libneo_ultralight.dylib" \
+             "target/$TARGET/release/libneo_ultralight.a" dist/package/lib/
+          cp -R include/. dist/package/include/
+          cp -R compat/cpp/. dist/package/include/
+          cp README.md MIGRATION.md LICENSE dist/package/
+          printf 'target=%s\ncommit=%s\nfeatures=html,javascript\n' \
+            "$TARGET" "$GITHUB_SHA" > dist/package/BUILD-INFO.txt
+          tar -C dist/package -czf "dist/$ARCHIVE" .
+          (cd dist && shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256")
+
+      - name: Upload Action artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: neo-ultralight-macos-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  release:
+    name: Publish tagged release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: neo-ultralight-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify downloaded archives
+        working-directory: release-assets
+        run: sha256sum --check -- *.sha256
+
+      - name: Create aggregate checksums
+        working-directory: release-assets
+        run: sha256sum -- *.zip *.tar.gz > SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: neo-ultralight ${{ github.ref_name }}
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: release-assets/*
