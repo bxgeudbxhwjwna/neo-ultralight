@@ -184,9 +184,9 @@ fn ordinary_private_data_does_not_leak_to_a_reused_object_address() {
         let context = JSGlobalContextCreate(ptr::null_mut());
         let token = 0x1001usize as *mut c_void;
 
-        // QuickJS's size-class allocator normally reuses a just-freed object
-        // immediately. Repeated allocation also exercises reuse across size-class
-        // free lists without relying on a particular allocator implementation.
+        // A context-owned handle stays live after Unprotect. If a future
+        // implementation releases unreachable handles earlier, allocator
+        // reuse must still not expose this object's private data to another.
         for _ in 0..1024 {
             let original = JSObjectMake(context, ptr::null_mut(), ptr::null_mut());
             assert!(JSObjectSetPrivate(original, token));
@@ -199,7 +199,12 @@ fn ordinary_private_data_does_not_leak_to_a_reused_object_address() {
                 JSObjectGetPrivate(replacement).is_null(),
                 "a newly allocated object inherited stale private data"
             );
-            assert!(JSObjectGetPrivate(original).is_null());
+            // Unprotect does not invalidate a C handle; the context owns one
+            // QuickJS reference until it is released. Since original remains
+            // reachable here, it is still the same live object after GC.
+            assert_eq!(JSObjectGetPrivate(original), token);
+            // The assertions verify that the live original retains its data
+            // while a distinct object never inherits the association.
         }
 
         JSGlobalContextRelease(context);
