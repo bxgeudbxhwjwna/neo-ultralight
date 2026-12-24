@@ -63,7 +63,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Install MinGW toolchain
-        uses: msys2/setup-msys2@14a59e80559fe2189346b3f70216aa641f9bb10a
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: ${{ matrix.msystem }}
           update: true
