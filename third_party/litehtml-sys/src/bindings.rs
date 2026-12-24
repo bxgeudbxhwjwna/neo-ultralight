@@ -292,7 +292,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn lh_font_description_decoration_color(fd: *const lh_font_description_t)
-        -> lh_web_color_t;
+    -> lh_web_color_t;
 }
 unsafe extern "C" {
     pub fn lh_font_description_emphasis_style(
@@ -349,7 +349,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn lh_background_layer_repeat(layer: *const lh_background_layer_t)
-        -> ::std::os::raw::c_int;
+    -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn lh_background_layer_is_root(
@@ -649,69 +649,46 @@ pub struct lh_container_vtable {
         ),
     >,
 }
-#[allow(clippy::unnecessary_operation, clippy::identity_op)]
-const _: () = {
-    ["Size of lh_container_vtable"][::std::mem::size_of::<lh_container_vtable>() - 232usize];
-    ["Alignment of lh_container_vtable"][::std::mem::align_of::<lh_container_vtable>() - 8usize];
-    ["Offset of field: lh_container_vtable::create_font"]
-        [::std::mem::offset_of!(lh_container_vtable, create_font) - 0usize];
-    ["Offset of field: lh_container_vtable::delete_font"]
-        [::std::mem::offset_of!(lh_container_vtable, delete_font) - 8usize];
-    ["Offset of field: lh_container_vtable::text_width"]
-        [::std::mem::offset_of!(lh_container_vtable, text_width) - 16usize];
-    ["Offset of field: lh_container_vtable::draw_text"]
-        [::std::mem::offset_of!(lh_container_vtable, draw_text) - 24usize];
-    ["Offset of field: lh_container_vtable::pt_to_px"]
-        [::std::mem::offset_of!(lh_container_vtable, pt_to_px) - 32usize];
-    ["Offset of field: lh_container_vtable::get_default_font_size"]
-        [::std::mem::offset_of!(lh_container_vtable, get_default_font_size) - 40usize];
-    ["Offset of field: lh_container_vtable::get_default_font_name"]
-        [::std::mem::offset_of!(lh_container_vtable, get_default_font_name) - 48usize];
-    ["Offset of field: lh_container_vtable::draw_list_marker"]
-        [::std::mem::offset_of!(lh_container_vtable, draw_list_marker) - 56usize];
-    ["Offset of field: lh_container_vtable::load_image"]
-        [::std::mem::offset_of!(lh_container_vtable, load_image) - 64usize];
-    ["Offset of field: lh_container_vtable::get_image_size"]
-        [::std::mem::offset_of!(lh_container_vtable, get_image_size) - 72usize];
-    ["Offset of field: lh_container_vtable::draw_image"]
-        [::std::mem::offset_of!(lh_container_vtable, draw_image) - 80usize];
-    ["Offset of field: lh_container_vtable::draw_solid_fill"]
-        [::std::mem::offset_of!(lh_container_vtable, draw_solid_fill) - 88usize];
-    ["Offset of field: lh_container_vtable::draw_linear_gradient"]
-        [::std::mem::offset_of!(lh_container_vtable, draw_linear_gradient) - 96usize];
-    ["Offset of field: lh_container_vtable::draw_radial_gradient"]
-        [::std::mem::offset_of!(lh_container_vtable, draw_radial_gradient) - 104usize];
-    ["Offset of field: lh_container_vtable::draw_conic_gradient"]
-        [::std::mem::offset_of!(lh_container_vtable, draw_conic_gradient) - 112usize];
-    ["Offset of field: lh_container_vtable::draw_borders"]
-        [::std::mem::offset_of!(lh_container_vtable, draw_borders) - 120usize];
-    ["Offset of field: lh_container_vtable::set_caption"]
-        [::std::mem::offset_of!(lh_container_vtable, set_caption) - 128usize];
-    ["Offset of field: lh_container_vtable::set_base_url"]
-        [::std::mem::offset_of!(lh_container_vtable, set_base_url) - 136usize];
-    ["Offset of field: lh_container_vtable::link"]
-        [::std::mem::offset_of!(lh_container_vtable, link) - 144usize];
-    ["Offset of field: lh_container_vtable::on_anchor_click"]
-        [::std::mem::offset_of!(lh_container_vtable, on_anchor_click) - 152usize];
-    ["Offset of field: lh_container_vtable::on_mouse_event"]
-        [::std::mem::offset_of!(lh_container_vtable, on_mouse_event) - 160usize];
-    ["Offset of field: lh_container_vtable::set_cursor"]
-        [::std::mem::offset_of!(lh_container_vtable, set_cursor) - 168usize];
-    ["Offset of field: lh_container_vtable::transform_text"]
-        [::std::mem::offset_of!(lh_container_vtable, transform_text) - 176usize];
-    ["Offset of field: lh_container_vtable::import_css"]
-        [::std::mem::offset_of!(lh_container_vtable, import_css) - 184usize];
-    ["Offset of field: lh_container_vtable::set_clip"]
-        [::std::mem::offset_of!(lh_container_vtable, set_clip) - 192usize];
-    ["Offset of field: lh_container_vtable::del_clip"]
-        [::std::mem::offset_of!(lh_container_vtable, del_clip) - 200usize];
-    ["Offset of field: lh_container_vtable::get_viewport"]
-        [::std::mem::offset_of!(lh_container_vtable, get_viewport) - 208usize];
-    ["Offset of field: lh_container_vtable::get_media_features"]
-        [::std::mem::offset_of!(lh_container_vtable, get_media_features) - 216usize];
-    ["Offset of field: lh_container_vtable::get_language"]
-        [::std::mem::offset_of!(lh_container_vtable, get_language) - 224usize];
-};
+macro_rules! assert_lh_container_vtable_layout {
+    ($size:expr, $align:expr; $($field:ident),+ $(,)?) => {
+        const _: () = {
+            ["Size of lh_container_vtable"]
+                [::std::mem::size_of::<lh_container_vtable>() - $size];
+            ["Alignment of lh_container_vtable"]
+                [::std::mem::align_of::<lh_container_vtable>() - $align];
+            let mut offset = 0usize;
+            $(
+                ["Offset of lh_container_vtable field"]
+                    [::std::mem::offset_of!(lh_container_vtable, $field) - offset];
+                offset += ::std::mem::size_of::<usize>();
+            )+
+            let _ = offset;
+        };
+    };
+}
+
+// Every callback is a C function pointer, so its width and alignment follow
+// the target pointer width. Keep these checks for both supported ABIs.
+#[cfg(target_pointer_width = "64")]
+assert_lh_container_vtable_layout!(232, 8;
+    create_font, delete_font, text_width, draw_text, pt_to_px,
+    get_default_font_size, get_default_font_name, draw_list_marker, load_image,
+    get_image_size, draw_image, draw_solid_fill, draw_linear_gradient,
+    draw_radial_gradient, draw_conic_gradient, draw_borders, set_caption,
+    set_base_url, link, on_anchor_click, on_mouse_event, set_cursor,
+    transform_text, import_css, set_clip, del_clip, get_viewport,
+    get_media_features, get_language,
+);
+#[cfg(target_pointer_width = "32")]
+assert_lh_container_vtable_layout!(116, 4;
+    create_font, delete_font, text_width, draw_text, pt_to_px,
+    get_default_font_size, get_default_font_name, draw_list_marker, load_image,
+    get_image_size, draw_image, draw_solid_fill, draw_linear_gradient,
+    draw_radial_gradient, draw_conic_gradient, draw_borders, set_caption,
+    set_base_url, link, on_anchor_click, on_mouse_event, set_cursor,
+    transform_text, import_css, set_clip, del_clip, get_viewport,
+    get_media_features, get_language,
+);
 pub type lh_container_vtable_t = lh_container_vtable;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

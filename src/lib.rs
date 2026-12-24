@@ -37,7 +37,7 @@ pub(crate) fn ffi<T: Default>(f: impl FnOnce() -> T) -> T {
 
 /// # Safety
 /// `ptr` must be null or a valid pointer to a UTF-8 string for `len` bytes.
-pub(crate) unsafe fn utf8_slice<'a>(ptr: *const i8, len: usize) -> Option<&'a [u8]> {
+pub(crate) unsafe fn utf8_slice<'a>(ptr: *const core::ffi::c_char, len: usize) -> Option<&'a [u8]> {
     if ptr.is_null() {
         return None;
     }

@@ -73,21 +73,21 @@ jobs:
       - name: Build release libraries
         shell: msys2 {0}
         env:
-          CC: ${{ matrix.cc }}
-          CXX: ${{ matrix.cxx }}
-          AR: ${{ matrix.ar }}
-          RANLIB: ${{ matrix.ranlib }}
           TARGET: ${{ matrix.target }}
+          CC_FOR_TARGET: ${{ matrix.cc }}
+          CXX_FOR_TARGET: ${{ matrix.cxx }}
+          AR_FOR_TARGET: ${{ matrix.ar }}
+          RANLIB_FOR_TARGET: ${{ matrix.ranlib }}
         run: |
           set -euo pipefail
           export PATH="$(cygpath -u "$CARGO_HOME")/bin:$PATH"
           target_env="${TARGET//-/_}"
           target_upper="${target_env^^}"
-          export "CC_${target_env}=$CC" "CXX_${target_env}=$CXX"
-          export "AR_${target_env}=$AR" "RANLIB_${target_env}=$RANLIB"
-          export "CARGO_TARGET_${target_upper}_LINKER=$CC"
-          export "CARGO_TARGET_${target_upper}_AR=$AR"
-          command -v "$CC" "$CXX" "$AR" "$RANLIB"
+          export "CC_${target_env}=$CC_FOR_TARGET" "CXX_${target_env}=$CXX_FOR_TARGET"
+          export "AR_${target_env}=$AR_FOR_TARGET" "RANLIB_${target_env}=$RANLIB_FOR_TARGET"
+          export "CARGO_TARGET_${target_upper}_LINKER=$CC_FOR_TARGET"
+          export "CARGO_TARGET_${target_upper}_AR=$AR_FOR_TARGET"
+          command -v "$CC_FOR_TARGET" "$CXX_FOR_TARGET" "$AR_FOR_TARGET" "$RANLIB_FOR_TARGET"
           cargo build --locked --release --target "$TARGET" --features gpu
 
       - name: Package SDK
