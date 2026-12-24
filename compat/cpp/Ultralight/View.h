@@ -284,27 +284,8 @@ public:
     });
   }
   static ULView CreateChild(void* data, ULView view, ULString opener, ULString target,
-                            bool popup, ULIntRect rect) {
-    auto* bridge = static_cast<ViewListenerBridge*>(data);
-    return bridge->state.Guard<ULView>(nullptr, [&] {
-      auto result = bridge->listener->OnCreateChildView(
-          FromNativeView(view), FromBorrowedString(opener), FromBorrowedString(target),
-          popup, FromC(rect));
-      ULView handle = result ? result->native_handle() : nullptr;
-      if (handle) bridge->retained_children.push_back(std::move(result));
-      return handle;
-    });
-  }
-  static ULView CreateInspector(void* data, ULView view, bool local, ULString url) {
-    auto* bridge = static_cast<ViewListenerBridge*>(data);
-    return bridge->state.Guard<ULView>(nullptr, [&] {
-      auto result = bridge->listener->OnCreateInspectorView(
-          FromNativeView(view), local, FromBorrowedString(url));
-      ULView handle = result ? result->native_handle() : nullptr;
-      if (handle) bridge->retained_children.push_back(std::move(result));
-      return handle;
-    });
-  }
+                            bool popup, ULIntRect rect);
+  static ULView CreateInspector(void* data, ULView view, bool local, ULString url);
   static void Close(void* data, ULView view) {
     auto* bridge = static_cast<ViewListenerBridge*>(data);
     bridge->state.Guard(false, [&] {
@@ -464,6 +445,32 @@ protected:
 };
 
 namespace detail {
+
+// These callbacks call a View member and therefore require its complete type.
+inline ULView ViewListenerBridge::CreateChild(
+    void* data, ULView view, ULString opener, ULString target, bool popup, ULIntRect rect) {
+  auto* bridge = static_cast<ViewListenerBridge*>(data);
+  return bridge->state.Guard<ULView>(nullptr, [&] {
+    auto result = bridge->listener->OnCreateChildView(
+        FromNativeView(view), FromBorrowedString(opener), FromBorrowedString(target),
+        popup, FromC(rect));
+    ULView handle = result ? result->native_handle() : nullptr;
+    if (handle) bridge->retained_children.push_back(std::move(result));
+    return handle;
+  });
+}
+
+inline ULView ViewListenerBridge::CreateInspector(
+    void* data, ULView view, bool local, ULString url) {
+  auto* bridge = static_cast<ViewListenerBridge*>(data);
+  return bridge->state.Guard<ULView>(nullptr, [&] {
+    auto result = bridge->listener->OnCreateInspectorView(
+        FromNativeView(view), local, FromBorrowedString(url));
+    ULView handle = result ? result->native_handle() : nullptr;
+    if (handle) bridge->retained_children.push_back(std::move(result));
+    return handle;
+  });
+}
 
 class JSContextLock final : public ::JSContext {
 public:

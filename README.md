@@ -11,6 +11,16 @@
 
 **启用 `gpu` 也不等于 GPU HTML 栅格化**：HTML/CSS 仍先在 CPU 栅格化，GPU 路径负责后续纹理处理和显示，且没有自动创建交换链。完整浏览器 API/DOM、网络与存储栈、复杂 CSS 滤镜、完整 GPUDriver 着色器以及多线程渲染均未完成，不能按完整浏览器能力使用。
 
+## 直接运行
+
+新设备恢复、工具链准备和迁移范围见 [`MIGRATION.md`](MIGRATION.md)。安装 Rust 1.87+ 和匹配的 C/C++17 工具链后，在仓库根目录执行：
+
+```sh
+cargo run --example smoke
+```
+
+该命令实际加载 HTML/CSS、执行 QuickJS、检查 BGRA 像素并生成 `target/neo-ultralight-smoke.png`。它是离线、无窗口的可运行示例，不需要 JDK、官方 Ultralight DLL 或 DX12；可用第一个命令行参数指定其他 PNG 输出路径。
+
 ## Windows 构建与测试
 
 需要 Rust 1.87 或更新版本，以及与 Rust target 匹配的 C/C++17 工具链；litehtml 和 QuickJS 的本地编译也依赖该工具链。以下命令在仓库根目录执行：
