@@ -30,31 +30,22 @@ jobs:
         include:
           - arch: x86
             target: i686-pc-windows-gnu
-            msystem: MINGW32
-            package_arch: i686
-            cc: i686-w64-mingw32-gcc
-            cxx: i686-w64-mingw32-g++
-            ar: i686-w64-mingw32-ar
-            ranlib: i686-w64-mingw32-ranlib
+            cc: i686-w64-mingw32-clang
+            cxx: i686-w64-mingw32-clang++
+            extra_features: ',rquickjs-sys/bindgen'
           - arch: x86_64
             target: x86_64-pc-windows-gnu
-            msystem: UCRT64
-            package_arch: ucrt-x86_64
-            cc: x86_64-w64-mingw32-gcc
-            cxx: x86_64-w64-mingw32-g++
-            ar: x86_64-w64-mingw32-ar
-            ranlib: x86_64-w64-mingw32-ranlib
+            cc: x86_64-w64-mingw32-clang
+            cxx: x86_64-w64-mingw32-clang++
+            extra_features: ''
           - arch: arm64
             target: aarch64-pc-windows-gnullvm
-            msystem: CLANGARM64
-            package_arch: clang-aarch64
             cc: aarch64-w64-mingw32-clang
             cxx: aarch64-w64-mingw32-clang++
-            ar: llvm-ar
-            ranlib: llvm-ranlib
+            extra_features: ''
     steps:
       - name: Check out source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust target
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -62,67 +53,53 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
-      - name: Install MinGW toolchain
-        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
-        with:
-          msystem: ${{ matrix.msystem }}
-          update: true
-          path-type: minimal
-          install: mingw-w64-${{ matrix.package_arch }}-toolchain
-
-      - name: Install ARM64 cross compiler
-        if: matrix.arch == 'arm64'
+      - name: Install llvm-mingw cross compiler
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $version = '20261215'
           $archive = "llvm-mingw-$version-ucrt-x86_64.zip"
           curl.exe --fail --location --retry 3 --output "$env:RUNNER_TEMP\$archive" "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/$archive"
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to download llvm-mingw' }
           Expand-Archive -Path "$env:RUNNER_TEMP\$archive" -DestinationPath "$env:RUNNER_TEMP"
           echo "$env:RUNNER_TEMP\llvm-mingw-$version-ucrt-x86_64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
       - name: Build release libraries
-        shell: msys2 {0}
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
           CC_FOR_TARGET: ${{ matrix.cc }}
           CXX_FOR_TARGET: ${{ matrix.cxx }}
-          AR_FOR_TARGET: ${{ matrix.ar }}
-          RANLIB_FOR_TARGET: ${{ matrix.ranlib }}
+          EXTRA_FEATURES: ${{ matrix.extra_features }}
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
         run: |
           set -euo pipefail
-          export PATH="$(cygpath -u "$CARGO_HOME")/bin:$PATH"
           target_env="${TARGET//-/_}"
           target_upper="${target_env^^}"
           export "CC_${target_env}=$CC_FOR_TARGET" "CXX_${target_env}=$CXX_FOR_TARGET"
-          export "AR_${target_env}=$AR_FOR_TARGET" "RANLIB_${target_env}=$RANLIB_FOR_TARGET"
+          export "AR_${target_env}=llvm-ar" "RANLIB_${target_env}=llvm-ranlib"
           export "CARGO_TARGET_${target_upper}_LINKER=$CC_FOR_TARGET"
-          export "CARGO_TARGET_${target_upper}_AR=$AR_FOR_TARGET"
-          export "CC_${target_env}=$(cygpath -m "$(command -v "$CC_FOR_TARGET")")"
-          export "CXX_${target_env}=$(cygpath -m "$(command -v "$CXX_FOR_TARGET")")"
-          export "AR_${target_env}=$(cygpath -m "$(command -v "$AR_FOR_TARGET")")"
-          export "RANLIB_${target_env}=$(cygpath -m "$(command -v "$RANLIB_FOR_TARGET")")"
-          cargo build --locked --release --target "$TARGET" --features gpu
+          export "CARGO_TARGET_${target_upper}_AR=llvm-ar"
+          command -v "$CC_FOR_TARGET" "$CXX_FOR_TARGET" llvm-ar llvm-ranlib
+          cargo build --locked --release --target "$TARGET" --features "gpu$EXTRA_FEATURES"
 
       - name: Package SDK
-        shell: msys2 {0}
+        shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
           ARCHIVE: neo-ultralight-windows-${{ matrix.arch }}.zip
         run: |
-          set -euo pipefail
-          mkdir -p dist/package/bin dist/package/lib dist/package/include
-          cp "target/$TARGET/release/neo_ultralight.dll" dist/package/bin/
-          cp "target/$TARGET/release/libneo_ultralight.dll.a" \
-             "target/$TARGET/release/libneo_ultralight.a" dist/package/lib/
-          cp -R include/. dist/package/include/
-          cp -R compat/cpp/. dist/package/include/
-          cp README.md MIGRATION.md LICENSE dist/package/
-          printf 'target=%s\ncommit=%s\nfeatures=html,javascript,gpu\n' \
-            "$TARGET" "$GITHUB_SHA" > dist/package/BUILD-INFO.txt
-          "/c/Program Files/7-Zip/7z.exe" a -tzip -mx=9 -bd \
-            "dist/$ARCHIVE" './dist/package/*'
-          (cd dist && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256")
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist/package/bin, dist/package/lib, dist/package/include | Out-Null
+          Copy-Item "target/$env:TARGET/release/neo_ultralight.dll" dist/package/bin/
+          Copy-Item "target/$env:TARGET/release/libneo_ultralight.dll.a", "target/$env:TARGET/release/libneo_ultralight.a" dist/package/lib/
+          Copy-Item include/* dist/package/include/ -Recurse
+          Copy-Item compat/cpp/* dist/package/include/ -Recurse
+          Copy-Item README.md, MIGRATION.md, LICENSE dist/package/
+          Set-Content dist/package/BUILD-INFO.txt "target=$env:TARGET`ncommit=$env:GITHUB_SHA`nfeatures=html,javascript,gpu"
+          Compress-Archive -Path dist/package/* -DestinationPath "dist/$env:ARCHIVE" -CompressionLevel Optimal
+          $hash = (Get-FileHash "dist/$env:ARCHIVE" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content "dist/$env:ARCHIVE.sha256" "$hash *$env:ARCHIVE" -NoNewline
 
       - name: Upload Action artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -160,7 +137,7 @@ jobs:
             packages: gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
     steps:
       - name: Check out source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust target
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -246,7 +223,7 @@ jobs:
             clang_arch: arm64
     steps:
       - name: Check out source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust target
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
