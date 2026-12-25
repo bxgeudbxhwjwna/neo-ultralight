@@ -33,13 +33,13 @@ jobs:
             cc: i686-w64-mingw32-clang
             cxx: i686-w64-mingw32-clang++
             extra_features: ',windows-bindgen'
-            bindgen_args: ''
+            bindgen_args: '--target=i686-pc-windows-gnu'
           - arch: x86_64
             target: x86_64-pc-windows-gnullvm
             cc: x86_64-w64-mingw32-clang
             cxx: x86_64-w64-mingw32-clang++
-            extra_features: ''
-            bindgen_args: ''
+            extra_features: ',windows-bindgen'
+            bindgen_args: '--target=x86_64-pc-windows-gnu'
           - arch: arm64
             target: aarch64-pc-windows-gnullvm
             cc: aarch64-w64-mingw32-clang
@@ -97,8 +97,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/package/bin, dist/package/lib, dist/package/include | Out-Null
           Copy-Item "target/$env:TARGET/release/neo_ultralight.dll" dist/package/bin/
           Copy-Item "target/$env:TARGET/release/libneo_ultralight.dll.a", "target/$env:TARGET/release/libneo_ultralight.a" dist/package/lib/
-          Copy-Item include/* dist/package/include/ -Recurse
-          Copy-Item compat/cpp/* dist/package/include/ -Recurse
+          Copy-Item include/* dist/package/include/ -Recurse -Force
+          Copy-Item compat/cpp/* dist/package/include/ -Recurse -Force
           Copy-Item README.md, MIGRATION.md, LICENSE dist/package/
           Set-Content dist/package/BUILD-INFO.txt "target=$env:TARGET`ncommit=$env:GITHUB_SHA`nfeatures=html,javascript,gpu"
           Compress-Archive -Path dist/package/* -DestinationPath "dist/$env:ARCHIVE" -CompressionLevel Optimal
