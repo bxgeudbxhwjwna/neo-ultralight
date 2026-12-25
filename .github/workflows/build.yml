@@ -29,20 +29,23 @@ jobs:
       matrix:
         include:
           - arch: x86
-            target: i686-pc-windows-gnu
+            target: i686-pc-windows-gnullvm
             cc: i686-w64-mingw32-clang
             cxx: i686-w64-mingw32-clang++
             extra_features: ',windows-bindgen'
+            bindgen_args: ''
           - arch: x86_64
-            target: x86_64-pc-windows-gnu
+            target: x86_64-pc-windows-gnullvm
             cc: x86_64-w64-mingw32-clang
             cxx: x86_64-w64-mingw32-clang++
             extra_features: ''
+            bindgen_args: ''
           - arch: arm64
             target: aarch64-pc-windows-gnullvm
             cc: aarch64-w64-mingw32-clang
             cxx: aarch64-w64-mingw32-clang++
             extra_features: ',windows-bindgen'
+            bindgen_args: '--target=aarch64-pc-windows-gnu'
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -71,6 +74,7 @@ jobs:
           CC_FOR_TARGET: ${{ matrix.cc }}
           CXX_FOR_TARGET: ${{ matrix.cxx }}
           EXTRA_FEATURES: ${{ matrix.extra_features }}
+          BINDGEN_EXTRA_CLANG_ARGS: ${{ matrix.bindgen_args }}
           LIBCLANG_PATH: C:\Program Files\LLVM\bin
         run: |
           set -euo pipefail
