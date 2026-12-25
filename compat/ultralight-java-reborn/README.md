@@ -20,7 +20,7 @@ git apply /path/to/0001-use-neo-ultralight.patch
 先构建包含 GPUDriver 导出的动态库；默认特性不足以链接 Java Reborn 的 `Platform.h`：
 
 ```powershell
-cargo build --release --features gpu
+cargo build --release --features dx12
 ```
 
 Windows SDK 目录需按下述布局准备；`include/` 是合并树，不是两个独立的包含目录：

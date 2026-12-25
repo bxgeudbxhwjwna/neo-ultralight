@@ -1,4 +1,4 @@
-#![cfg(feature = "gpu")]
+#![cfg(feature = "dx12")]
 
 use core::ffi::{c_char, c_void};
 use std::ffi::{CStr, CString};

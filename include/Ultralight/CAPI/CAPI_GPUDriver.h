@@ -210,7 +210,7 @@ ULExport ULMatrix4x4 ulApplyProjection(ULMatrix4x4 transform, float viewport_wid
                                        float viewport_height, bool flip_y);
 ULExport void ulPlatformSetGPUDriver(ULGPUDriver gpu_driver);
 
-/* Optional built-in DX12/wgpu implementation (the Rust `gpu` feature).
+/* Optional built-in DX12/wgpu implementation (the Rust `dx12` feature).
  * `view_key` is any stable non-zero value unique to a live View (its handle is suitable).
  * Returned targets are empty when initialization, validation, or rendering fails.
  * Error strings follow neoGpuFreeError's ownership contract.

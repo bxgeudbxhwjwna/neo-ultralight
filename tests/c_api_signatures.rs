@@ -117,7 +117,7 @@ fn upstream_jni_exports_have_the_expected_c_signatures() {
     export!(JSObjectGetPrivate: (JSObjectRef) -> *mut c_void);
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(feature = "dx12")]
 #[test]
 fn gpu_exports_have_the_expected_c_signatures() {
     use neo_ultralight::gpu_driver::*;

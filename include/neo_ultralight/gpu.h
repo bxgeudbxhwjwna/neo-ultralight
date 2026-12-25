@@ -110,7 +110,7 @@ NEO_ULTRALIGHT_EXPORT bool neoGpuOpenGLReleaseFrame(
     ULView view, uint64_t serial, uint64_t sync, char** error);
 NEO_ULTRALIGHT_EXPORT void neoGpuDriverDisable(void);
 
-/* Optional Direct3D 12 BGRA8 transfer API; build Rust with --features gpu. */
+/* Optional Direct3D 12 BGRA8 transfer API; build Rust with --features dx12. */
 typedef struct GpuContext NeoGpuContext;
 typedef struct GpuTexture NeoGpuTexture;
 

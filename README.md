@@ -6,11 +6,11 @@
 
 - `html`（默认）：litehtml 负责 HTML/CSS 布局，litehtml/tiny-skia 在 **CPU** 上生成 BGRA8 像素。
 - `javascript`（默认）：通过 rquickjs 使用 QuickJS，提供脚本执行及部分 JavaScriptCore/JNI 所需接口。
-- `gpu`（可选，仅 Direct3D 12）：wgpu 提供 BGRA8 纹理上传、回读、GPUDriver ABI 及显示路径；`include/neo_ultralight/gpu.h` 是独立 C 接口。
+- `dx12`（可选）：wgpu 提供 Direct3D 12 BGRA8 纹理上传、回读、GPUDriver ABI 及显示路径；`include/neo_ultralight/gpu.h` 是独立 C 接口。旧 `gpu` feature 保留为 `dx12` 的兼容别名。
 - `opengl` / `vulkan`（可选）：复用游戏当前 GL context 或 Vulkan device，输出真实共享 `GLuint`/`VkImage`，用 GPU fence/timeline semaphore 交接帧。游戏直接采样 UI，画面合成无需经过 CPU；详见 [`docs/GPU_BACKENDS.md`](docs/GPU_BACKENDS.md)。
 - `include/` 与 `compat/cpp/` 提供 C API 及供 Ultralight Java Reborn JNI 编译使用的部分 C++ 头文件。
 
-**启用 `gpu` 也不等于 GPU HTML 栅格化**：HTML/CSS 仍先在 CPU 栅格化，GPU 路径负责后续纹理处理和显示，且没有自动创建交换链。完整浏览器 API/DOM、网络与存储栈、复杂 CSS 滤镜、完整 GPUDriver 着色器以及多线程渲染均未完成，不能按完整浏览器能力使用。
+**启用 `dx12` 也不等于 GPU HTML 栅格化**：HTML/CSS 仍先在 CPU 栅格化，GPU 路径负责后续纹理处理和显示，且没有自动创建交换链。完整浏览器 API/DOM、网络与存储栈、复杂 CSS 滤镜、完整 GPUDriver 着色器以及多线程渲染均未完成，不能按完整浏览器能力使用。
 
 ## 直接运行
 
@@ -31,7 +31,11 @@ cargo run --locked --example smoke
 cargo build --release
 cargo test
 
-# 启用全部特性（增加 wgpu DX12）
+# 仅增加 Direct3D 12 路径
+cargo build --release --features dx12
+cargo test --no-default-features --features dx12
+
+# 启用全部特性（DX12、OpenGL、Vulkan 等）
 cargo test --all-features
 cargo build --release --all-features
 ```
@@ -44,7 +48,7 @@ cargo build --release --all-features
 
 目标接口是 Java Reborn 0.3.0 对应的 Ultralight 2.0 C++/JavaScriptCore JNI 层。当前仓库不包含 Java 工程，只提供最小补丁。已在固定上游提交上验证 49 个 JNI C++ 源编译链接、定制 Java → JNI → C ABI smoke，以及使用预编译原生库的 Gradle `assemble`；**这不代表官方完整 example 或完整 SDK 兼容已通过**。需要先完成适配，不能只替换官方 SDK 的 DLL：
 
-1. 先运行 `cargo build --release --features gpu`，再构造 SDK 风格目录：将本项目的 `include/` 和 `compat/cpp/` 都加入头文件搜索路径（或合并到该目录的 `include/`），把 `neo_ultralight.dll` 和对应导入库放入运行时 `bin/`、链接用 `lib/`。Java Reborn 的 `Platform.h` 无条件引用 GPUDriver 导出，因此这里不能只构建默认特性。
+1. 先运行 `cargo build --release --features dx12`，再构造 SDK 风格目录：将本项目的 `include/` 和 `compat/cpp/` 都加入头文件搜索路径（或合并到该目录的 `include/`），把 `neo_ultralight.dll` 和对应导入库放入运行时 `bin/`、链接用 `lib/`。Java Reborn 的 `Platform.h` 无条件引用 GPUDriver 导出，因此这里不能只构建默认特性。
 2. 修改 `modules/platform-jni/src/main/c/cmake/Ultralight.cmake` 中的 `ultralight` 链接目标：保留上述头文件与库目录，把默认的 `AppCore Ultralight UltralightCore WebCore` 改为 `neo_ultralight`。
 3. 修改 `UJRJniPlatformProvider.java` 的 `ULTRALIGHT_LIBRARIES`，只加载 `neo_ultralight`，而不是依次加载四个官方运行库。
 4. 在 Java Reborn 根目录按其现有 Gradle 参数构建并测试，例如（`$sdkDir`、`$runtimeDir` 指上述适配目录）：

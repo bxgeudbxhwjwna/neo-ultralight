@@ -54,6 +54,6 @@ Vulkan 上传后的 barrier 使 image 可供 shader read；宿主必须按上述
 
 ## 与 DX12 / 外部 GPUDriver 的关系
 
-`gpu` 保留现有 `wgpu` DX12 与官方 `ULGPUDriver` callback 实现。默认 feature 不启用这些 GPU 后端。使用 `neoGpuUseOpenGL`/`neoGpuUseVulkan` 后，accelerated View 走原生共享帧路径；`neoGpuDriverUseWgpu` 切回 DX12；后注册的外部 `ULGPUDriver` 也会使原生选择失效。禁用接口为 `neoGpuDriverDisable`，旧名 `neoGpuDriverDisableWgpu` 保留。
+`dx12` 启用现有 `wgpu` DX12 与官方 `ULGPUDriver` callback 实现；旧 `gpu` 是它的兼容别名。默认 feature 不启用这些 GPU 后端。使用 `neoGpuUseOpenGL`/`neoGpuUseVulkan` 后，accelerated View 走原生共享帧路径；`neoGpuDriverUseWgpu` 切回 DX12；后注册的外部 `ULGPUDriver` 也会使原生选择失效。禁用接口为 `neoGpuDriverDisable`，旧名 `neoGpuDriverDisableWgpu` 保留。
 
 此处没有跨 API 导入游戏 framebuffer，也不承诺不同物理 GPU 之间共享。GL↔Vulkan/DX12 跨 API 共享需要额外的 external memory/semaphore 与格式/驱动支持，不属于这个同 API、同设备接口。

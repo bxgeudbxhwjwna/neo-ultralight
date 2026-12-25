@@ -10,9 +10,9 @@ pub mod config;
 #[cfg(feature = "html")]
 pub mod document;
 pub mod events;
-#[cfg(feature = "gpu")]
+#[cfg(feature = "dx12")]
 pub mod gpu;
-#[cfg(feature = "gpu")]
+#[cfg(feature = "dx12")]
 pub mod gpu_driver;
 #[cfg(feature = "gpu_native")]
 pub mod gpu_native;

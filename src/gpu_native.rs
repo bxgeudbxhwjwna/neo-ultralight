@@ -1,6 +1,8 @@
 //! Native in-process GPU backends and the game-facing shared-frame C ABI.
 
-use crate::types::{ULBitmapFormat, ULRect, ULRenderTarget, ULView};
+#[cfg(any(feature = "opengl", feature = "vulkan"))]
+use crate::types::{ULBitmapFormat, ULRect};
+use crate::types::{ULRenderTarget, ULView};
 use core::ffi::c_char;
 use std::ffi::CString;
 use std::ptr;
@@ -38,7 +40,7 @@ pub struct NeoGpuFrame {
 }
 
 enum NativeDriver {
-    #[cfg(feature = "gpu")]
+    #[cfg(feature = "dx12")]
     Wgpu,
     #[cfg(feature = "opengl")]
     OpenGl(Box<crate::gpu_opengl::OpenGlBackend>),
@@ -74,7 +76,7 @@ fn install(driver: NativeDriver) -> Result<(), String> {
     let previous = lock()?.take();
     // Changing backend invalidates the cached legacy generation as well.
     GENERATION.fetch_add(1, Ordering::AcqRel);
-    #[cfg(feature = "gpu")]
+    #[cfg(feature = "dx12")]
     if !matches!(&driver, NativeDriver::Wgpu) {
         crate::gpu_driver::retire_legacy_driver()?;
     }
@@ -116,11 +118,11 @@ pub(crate) fn accelerated_available() -> bool {
         uninstall();
     }
     let native = DRIVER.try_lock().map_or(true, |driver| driver.is_some());
-    #[cfg(feature = "gpu")]
+    #[cfg(feature = "dx12")]
     {
         native || crate::gpu_driver::legacy_available()
     }
-    #[cfg(not(feature = "gpu"))]
+    #[cfg(not(feature = "dx12"))]
     {
         native
     }
@@ -140,60 +142,65 @@ pub(crate) fn render_cpu_view(
         uninstall();
     }
     drain_deferred();
-    let key = view as usize;
-    let generation = generation();
     let mut current = lock()?;
-    let driver = current.as_mut();
-    let texture_id = match driver {
-        #[cfg(feature = "gpu")]
-        Some(NativeDriver::Wgpu) | None => {
-            drop(current);
-            return crate::gpu_driver::render_cpu_view(view, width, height, pixels, row_bytes);
-        }
-        #[cfg(feature = "opengl")]
-        Some(NativeDriver::OpenGl(driver)) => {
-            driver
-                .render(key, width, height, pixels, row_bytes)?
-                .texture_id
-        }
-        #[cfg(feature = "vulkan")]
-        Some(NativeDriver::Vulkan(driver)) => {
-            // A raw VkImage does not fit the legacy u32 texture ID. Query its
-            // full native handle with neoGpuGetViewFrame instead.
-            driver.render(key, width, height, pixels, row_bytes)?;
-            0
-        }
-        #[cfg(not(feature = "gpu"))]
-        None => return Err("no native GPU driver is registered".into()),
-        #[allow(unreachable_patterns)]
-        _ => return Err("the native GPU backend is unavailable".into()),
-    };
-    let destroyed = DEFERRED_DESTROY.lock().is_ok_and(|requests| {
-        requests
-            .iter()
-            .any(|request| request.key == key && request.generation == generation)
-    });
-    drop(current);
-    drain_deferred();
-    if destroyed {
-        return Err("View was destroyed by a native GPU callback".into());
+    #[cfg(feature = "dx12")]
+    if matches!(current.as_mut(), Some(NativeDriver::Wgpu) | None) {
+        drop(current);
+        return crate::gpu_driver::render_cpu_view(view, width, height, pixels, row_bytes);
     }
-    Ok(ULRenderTarget {
-        is_empty: false,
-        width,
-        height,
-        texture_id,
-        texture_width: width,
-        texture_height: height,
-        texture_format: ULBitmapFormat::Bgra8UnormSrgb as u32,
-        uv_coords: ULRect {
-            left: 0.0,
-            top: 0.0,
-            right: 1.0,
-            bottom: 1.0,
-        },
-        render_buffer_id: 0,
-    })
+    #[cfg(any(feature = "opengl", feature = "vulkan"))]
+    {
+        let key = view as usize;
+        let generation = generation();
+        let texture_id = match current.as_mut() {
+            #[cfg(feature = "opengl")]
+            Some(NativeDriver::OpenGl(driver)) => {
+                driver
+                    .render(key, width, height, pixels, row_bytes)?
+                    .texture_id
+            }
+            #[cfg(feature = "vulkan")]
+            Some(NativeDriver::Vulkan(driver)) => {
+                // A raw VkImage does not fit the legacy u32 texture ID. Query its
+                // full native handle with neoGpuGetViewFrame instead.
+                driver.render(key, width, height, pixels, row_bytes)?;
+                0
+            }
+            None => return Err("no native GPU driver is registered".into()),
+            #[allow(unreachable_patterns)]
+            _ => return Err("the native GPU backend is unavailable".into()),
+        };
+        let destroyed = DEFERRED_DESTROY.lock().is_ok_and(|requests| {
+            requests
+                .iter()
+                .any(|request| request.key == key && request.generation == generation)
+        });
+        drop(current);
+        drain_deferred();
+        if destroyed {
+            return Err("View was destroyed by a native GPU callback".into());
+        }
+        Ok(ULRenderTarget {
+            is_empty: false,
+            width,
+            height,
+            texture_id,
+            texture_width: width,
+            texture_height: height,
+            texture_format: ULBitmapFormat::Bgra8UnormSrgb as u32,
+            uv_coords: ULRect {
+                left: 0.0,
+                top: 0.0,
+                right: 1.0,
+                bottom: 1.0,
+            },
+            render_buffer_id: 0,
+        })
+    }
+    #[cfg(not(any(feature = "opengl", feature = "vulkan")))]
+    {
+        Err("no native GPU driver is registered".into())
+    }
 }
 
 pub(crate) fn destroy_cpu_view(view: ULView) {
@@ -236,24 +243,24 @@ fn drain_deferred() {
         }
     };
     let mut retry = Vec::new();
-    #[cfg(feature = "gpu")]
+    #[cfg(feature = "dx12")]
     let mut legacy = Vec::new();
     for request in pending {
         if request.generation != generation() {
             continue;
         }
-        let result = match current.as_mut() {
+        let result: Result<(), String> = match current.as_mut() {
             #[cfg(feature = "opengl")]
             Some(NativeDriver::OpenGl(driver)) => driver.destroy_view(request.key),
             #[cfg(feature = "vulkan")]
             Some(NativeDriver::Vulkan(driver)) => driver.destroy_view(request.key),
-            #[cfg(feature = "gpu")]
+            #[cfg(feature = "dx12")]
             Some(NativeDriver::Wgpu) => {
                 legacy.push(request.key);
                 Ok(())
             }
             None => {
-                #[cfg(feature = "gpu")]
+                #[cfg(feature = "dx12")]
                 legacy.push(request.key);
                 Ok(())
             }
@@ -266,7 +273,7 @@ fn drain_deferred() {
         }
     }
     drop(current);
-    #[cfg(feature = "gpu")]
+    #[cfg(feature = "dx12")]
     for key in legacy {
         crate::gpu_driver::destroy_cpu_view(key as ULView);
     }
@@ -313,7 +320,7 @@ fn ffi<T: Default>(error: *mut *mut c_char, f: impl FnOnce() -> Result<T, String
 ///
 /// # Safety
 /// `error` must be null or a writable `char*` out-pointer.
-#[cfg(feature = "gpu")]
+#[cfg(feature = "dx12")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn neoGpuDriverUseWgpu(error: *mut *mut c_char) -> bool {
     ffi(error, || {
@@ -371,7 +378,7 @@ pub unsafe extern "C" fn neoGpuUseVulkan(
 #[unsafe(no_mangle)]
 pub extern "C" fn neoGpuDriverDisable() {
     DISABLE_PENDING.store(true, Ordering::Release);
-    #[cfg(feature = "gpu")]
+    #[cfg(feature = "dx12")]
     crate::gpu_driver::disable_legacy_driver();
     uninstall();
 }
@@ -391,14 +398,17 @@ pub unsafe extern "C" fn neoGpuGetViewFrame(view: ULView, error: *mut *mut c_cha
         if view.is_null() {
             return Err("view must not be null".into());
         }
+        #[cfg(any(feature = "opengl", feature = "vulkan"))]
         let key = view as usize;
         drain_deferred();
         let mut current = lock()?;
-        let frame = match current.as_mut() {
+        match current.as_mut() {
             #[cfg(feature = "opengl")]
             Some(NativeDriver::OpenGl(driver)) => {
                 let frame = driver.frame(key)?;
-                NeoGpuFrame {
+                Ok(NeoGpuFrame {
+                    struct_size: size_of::<NeoGpuFrame>() as u32,
+                    view_key: key,
                     backend: NEO_GPU_BACKEND_OPENGL,
                     texture: frame.texture_id as u64,
                     synchronization: frame.sync,
@@ -406,12 +416,14 @@ pub unsafe extern "C" fn neoGpuGetViewFrame(view: ULView, error: *mut *mut c_cha
                     width: frame.width,
                     height: frame.height,
                     ..Default::default()
-                }
+                })
             }
             #[cfg(feature = "vulkan")]
             Some(NativeDriver::Vulkan(driver)) => {
                 let frame = driver.frame(key)?;
-                NeoGpuFrame {
+                Ok(NeoGpuFrame {
+                    struct_size: size_of::<NeoGpuFrame>() as u32,
+                    view_key: key,
                     backend: NEO_GPU_BACKEND_VULKAN,
                     texture: frame.image,
                     synchronization: frame.semaphore,
@@ -423,19 +435,14 @@ pub unsafe extern "C" fn neoGpuGetViewFrame(view: ULView, error: *mut *mut c_cha
                     width: frame.width,
                     height: frame.height,
                     ..Default::default()
-                }
+                })
             }
-            #[cfg(feature = "gpu")]
+            #[cfg(feature = "dx12")]
             Some(NativeDriver::Wgpu) => {
-                return Err("DX12 has no native shared-frame handle; use OpenGL or Vulkan".into());
+                Err("DX12 has no native shared-frame handle; use OpenGL or Vulkan".into())
             }
-            None => return Err("no native GPU driver is registered".into()),
-        };
-        Ok(NeoGpuFrame {
-            struct_size: size_of::<NeoGpuFrame>() as u32,
-            view_key: key,
-            ..frame
-        })
+            None => Err("no native GPU driver is registered".into()),
+        }
     })
 }
 

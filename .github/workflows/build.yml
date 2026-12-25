@@ -32,19 +32,16 @@ jobs:
             target: i686-pc-windows-gnullvm
             cc: i686-w64-mingw32-clang
             cxx: i686-w64-mingw32-clang++
-            extra_features: ',windows-bindgen'
             bindgen_args: '--target=i686-pc-windows-gnu'
           - arch: x86_64
             target: x86_64-pc-windows-gnullvm
             cc: x86_64-w64-mingw32-clang
             cxx: x86_64-w64-mingw32-clang++
-            extra_features: ',windows-bindgen'
             bindgen_args: '--target=x86_64-pc-windows-gnu'
           - arch: arm64
             target: aarch64-pc-windows-gnullvm
             cc: aarch64-w64-mingw32-clang
             cxx: aarch64-w64-mingw32-clang++
-            extra_features: ',windows-bindgen'
             bindgen_args: '--target=aarch64-pc-windows-gnu'
     steps:
       - name: Check out source
@@ -73,7 +70,6 @@ jobs:
           TARGET: ${{ matrix.target }}
           CC_FOR_TARGET: ${{ matrix.cc }}
           CXX_FOR_TARGET: ${{ matrix.cxx }}
-          EXTRA_FEATURES: ${{ matrix.extra_features }}
           BINDGEN_EXTRA_CLANG_ARGS: ${{ matrix.bindgen_args }}
           LIBCLANG_PATH: C:\Program Files\LLVM\bin
         run: |
@@ -85,7 +81,7 @@ jobs:
           export "CARGO_TARGET_${target_upper}_LINKER=$CC_FOR_TARGET"
           export "CARGO_TARGET_${target_upper}_AR=llvm-ar"
           command -v "$CC_FOR_TARGET" "$CXX_FOR_TARGET" llvm-ar llvm-ranlib
-          cargo build --locked --release --target "$TARGET" --features "gpu$EXTRA_FEATURES"
+          cargo build --locked --release --target "$TARGET" --all-features
 
       - name: Package SDK
         shell: pwsh
@@ -100,7 +96,7 @@ jobs:
           Copy-Item include/* dist/package/include/ -Recurse -Force
           Copy-Item compat/cpp/* dist/package/include/ -Recurse -Force
           Copy-Item README.md, MIGRATION.md, LICENSE dist/package/
-          Set-Content dist/package/BUILD-INFO.txt "target=$env:TARGET`ncommit=$env:GITHUB_SHA`nfeatures=html,javascript,gpu"
+          Set-Content dist/package/BUILD-INFO.txt "target=$env:TARGET`ncommit=$env:GITHUB_SHA`nfeatures=all-features"
           Compress-Archive -Path dist/package/* -DestinationPath "dist/$env:ARCHIVE" -CompressionLevel Optimal
           $hash = (Get-FileHash "dist/$env:ARCHIVE" -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content "dist/$env:ARCHIVE.sha256" "$hash *$env:ARCHIVE" -NoNewline
@@ -182,7 +178,7 @@ jobs:
             export "CFLAGS_${target_env}=-march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard"
             export "CXXFLAGS_${target_env}=-march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard"
           fi
-          cargo build --locked --release --target "$TARGET"
+          cargo build --locked --release --target "$TARGET" --all-features
 
       - name: Package SDK
         env:
@@ -196,7 +192,7 @@ jobs:
           cp -R include/. dist/package/include/
           cp -R compat/cpp/. dist/package/include/
           cp README.md MIGRATION.md LICENSE dist/package/
-          printf 'target=%s\ncommit=%s\nfeatures=html,javascript\n' \
+          printf 'target=%s\ncommit=%s\nfeatures=all-features\n' \
             "$TARGET" "$GITHUB_SHA" > dist/package/BUILD-INFO.txt
           tar -C dist/package -czf "dist/$ARCHIVE" .
           (cd dist && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256")
@@ -250,7 +246,7 @@ jobs:
           export "CXXFLAGS_${target_env}=-arch $CLANG_ARCH"
           export "CARGO_TARGET_${target_upper}_LINKER=clang"
           export "CARGO_TARGET_${target_upper}_RUSTFLAGS=-C link-arg=-arch -C link-arg=$CLANG_ARCH"
-          cargo build --locked --release --target "$TARGET"
+          cargo build --locked --release --target "$TARGET" --all-features
 
       - name: Package SDK
         env:
@@ -264,7 +260,7 @@ jobs:
           cp -R include/. dist/package/include/
           cp -R compat/cpp/. dist/package/include/
           cp README.md MIGRATION.md LICENSE dist/package/
-          printf 'target=%s\ncommit=%s\nfeatures=html,javascript\n' \
+          printf 'target=%s\ncommit=%s\nfeatures=all-features\n' \
             "$TARGET" "$GITHUB_SHA" > dist/package/BUILD-INFO.txt
           tar -C dist/package -czf "dist/$ARCHIVE" .
           (cd dist && shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256")
