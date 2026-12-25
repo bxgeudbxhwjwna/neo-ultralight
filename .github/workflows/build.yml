@@ -32,7 +32,7 @@ jobs:
             target: i686-pc-windows-gnu
             cc: i686-w64-mingw32-clang
             cxx: i686-w64-mingw32-clang++
-            extra_features: ',rquickjs-sys/bindgen'
+            extra_features: ',windows-bindgen'
           - arch: x86_64
             target: x86_64-pc-windows-gnu
             cc: x86_64-w64-mingw32-clang
