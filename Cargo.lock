@@ -748,8 +748,6 @@ dependencies = [
 [[package]]
 name = "litehtml-sys"
 version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab1a25bf530060c91b8453316b0269bbeef03f70f0fca512f418f1e4419db6a8"
 dependencies = [
  "cc",
  "diffy",

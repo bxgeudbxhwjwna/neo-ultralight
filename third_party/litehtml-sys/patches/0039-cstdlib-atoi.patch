@@ -1,0 +1,8 @@
+Declare atoi explicitly. In particular, libc++ no longer supplies its
+transitive declaration when llvm-mingw compiles this translation unit.
+--- a/src/el_font.cpp
++++ b/src/el_font.cpp
+@@ -1,2 +1,3 @@
+ #include "el_font.h"
+ #include "document.h"
++#include <cstdlib>
