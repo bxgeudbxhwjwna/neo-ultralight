@@ -48,8 +48,8 @@ jobs:
             target: aarch64-pc-windows-gnullvm
             msystem: CLANGARM64
             package_arch: clang-aarch64
-            cc: clang
-            cxx: clang++
+            cc: aarch64-w64-mingw32-clang
+            cxx: aarch64-w64-mingw32-clang++
             ar: llvm-ar
             ranlib: llvm-ranlib
     steps:
@@ -70,6 +70,17 @@ jobs:
           path-type: minimal
           install: mingw-w64-${{ matrix.package_arch }}-toolchain
 
+      - name: Install ARM64 cross compiler
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '20261215'
+          $archive = "llvm-mingw-$version-ucrt-x86_64.zip"
+          curl.exe --fail --location --retry 3 --output "$env:RUNNER_TEMP\$archive" "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/$archive"
+          Expand-Archive -Path "$env:RUNNER_TEMP\$archive" -DestinationPath "$env:RUNNER_TEMP"
+          echo "$env:RUNNER_TEMP\llvm-mingw-$version-ucrt-x86_64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
       - name: Build release libraries
         shell: msys2 {0}
         env:
@@ -87,7 +98,10 @@ jobs:
           export "AR_${target_env}=$AR_FOR_TARGET" "RANLIB_${target_env}=$RANLIB_FOR_TARGET"
           export "CARGO_TARGET_${target_upper}_LINKER=$CC_FOR_TARGET"
           export "CARGO_TARGET_${target_upper}_AR=$AR_FOR_TARGET"
-          command -v "$CC_FOR_TARGET" "$CXX_FOR_TARGET" "$AR_FOR_TARGET" "$RANLIB_FOR_TARGET"
+          export "CC_${target_env}=$(cygpath -m "$(command -v "$CC_FOR_TARGET")")"
+          export "CXX_${target_env}=$(cygpath -m "$(command -v "$CXX_FOR_TARGET")")"
+          export "AR_${target_env}=$(cygpath -m "$(command -v "$AR_FOR_TARGET")")"
+          export "RANLIB_${target_env}=$(cygpath -m "$(command -v "$RANLIB_FOR_TARGET")")"
           cargo build --locked --release --target "$TARGET" --features gpu
 
       - name: Package SDK
