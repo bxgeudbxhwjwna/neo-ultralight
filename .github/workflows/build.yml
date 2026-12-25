@@ -53,6 +53,30 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
+      - name: Get Rust version
+        id: rust-version
+        shell: bash
+        run: echo "release=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo registry
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Cache Cargo build artifacts
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: target/${{ matrix.target }}
+          key: cargo-build-${{ runner.os }}-${{ matrix.target }}-${{ steps.rust-version.outputs.release }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-build-${{ runner.os }}-${{ matrix.target }}-${{ steps.rust-version.outputs.release }}-
+
       - name: Install llvm-mingw cross compiler
         shell: pwsh
         run: |
@@ -145,6 +169,29 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
+      - name: Get Rust version
+        id: rust-version
+        run: echo "release=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo registry
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Cache Cargo build artifacts
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: target/${{ matrix.target }}
+          key: cargo-build-${{ runner.os }}-${{ matrix.target }}-${{ steps.rust-version.outputs.release }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-build-${{ runner.os }}-${{ matrix.target }}-${{ steps.rust-version.outputs.release }}-
+
       - name: Install C/C++ cross toolchain
         run: |
           sudo apt-get update
@@ -230,6 +277,29 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
+
+      - name: Get Rust version
+        id: rust-version
+        run: echo "release=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo registry
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Cache Cargo build artifacts
+        uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: target/${{ matrix.target }}
+          key: cargo-build-${{ runner.os }}-${{ matrix.target }}-${{ steps.rust-version.outputs.release }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-build-${{ runner.os }}-${{ matrix.target }}-${{ steps.rust-version.outputs.release }}-
 
       - name: Build release libraries
         env:
