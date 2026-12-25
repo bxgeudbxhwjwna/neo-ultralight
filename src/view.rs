@@ -309,7 +309,7 @@ pub struct View {
     mouse_y: i32,
     mouse_down: bool,
     render_target: ULRenderTarget,
-    #[cfg(feature = "gpu")]
+    #[cfg(feature = "gpu_native")]
     gpu_driver_generation: u64,
     javascript_hook: Option<JavaScriptHook>,
     #[cfg(feature = "javascript")]
@@ -419,13 +419,15 @@ impl View {
             // a replacement frame. Keep the previous pixels and dirty state.
             return;
         }
-        #[cfg(feature = "gpu")]
+        #[cfg(feature = "gpu_native")]
         if view.config.is_accelerated {
             // A GPUDriver callback may synchronously resize this View. Keep an
             // independent snapshot so no callback can invalidate upload bytes.
+            // A native context-validation callback or legacy GPUDriver callback
+            // may resize/destroy the View. Keep upload bytes independently live.
             let pixels = view.surface.copy_pixels();
             let row_bytes = view.surface.bitmap.row_bytes as usize;
-            let target = crate::gpu_driver::render_cpu_view(
+            let target = crate::gpu_native::render_cpu_view(
                 this,
                 view.width,
                 view.height,
@@ -437,7 +439,7 @@ impl View {
             let succeeded = match target {
                 Ok(target) => {
                     let view = unsafe { &mut *this };
-                    view.gpu_driver_generation = crate::gpu_driver::generation();
+                    view.gpu_driver_generation = crate::gpu_native::generation();
                     view.render_target = target;
                     true
                 }
@@ -648,8 +650,8 @@ impl Drop for View {
         if let Some(renderer) = unsafe { self.renderer.as_mut() } {
             renderer.views.retain(|entry| *entry != self as *mut View);
         }
-        #[cfg(feature = "gpu")]
-        crate::gpu_driver::destroy_cpu_view(self);
+        #[cfg(feature = "gpu_native")]
+        crate::gpu_native::destroy_cpu_view(self);
         drop(std::mem::take(&mut self.retired_callbacks));
         #[cfg(feature = "javascript")]
         unsafe {
@@ -1208,8 +1210,8 @@ pub unsafe extern "C" fn ulCreateView(
             render_buffer_id: 0,
             ..Default::default()
         },
-        #[cfg(feature = "gpu")]
-        gpu_driver_generation: crate::gpu_driver::generation(),
+        #[cfg(feature = "gpu_native")]
+        gpu_driver_generation: crate::gpu_native::generation(),
         config,
         surface: Box::new(surface),
         html: String::new(),
@@ -1322,11 +1324,11 @@ view_getters! {
     ulViewGetDisplayId -> u32 => |view: &View| view.config.display_id,
     ulViewGetDeviceScale -> f64 => |view: &View| view.config.initial_device_scale,
     ulViewIsAccelerated -> bool => |view: &View| {
-        #[cfg(feature = "gpu")]
+        #[cfg(feature = "gpu_native")]
         {
-            view.config.is_accelerated && crate::gpu_driver::accelerated_available()
+            view.config.is_accelerated && crate::gpu_native::accelerated_available()
         }
-        #[cfg(not(feature = "gpu"))]
+        #[cfg(not(feature = "gpu_native"))]
         {
             let _ = view;
             false
@@ -1390,18 +1392,18 @@ pub unsafe extern "C" fn ulViewSetDeviceScale(view: ULView, scale: f64) {
 pub unsafe extern "C" fn ulViewGetRenderTarget(view: ULView) -> ULRenderTarget {
     unsafe { view.as_ref() }.map_or_default(|view| {
         let accelerated = {
-            #[cfg(feature = "gpu")]
+            #[cfg(feature = "gpu_native")]
             {
-                view.config.is_accelerated && crate::gpu_driver::accelerated_available()
+                view.config.is_accelerated && crate::gpu_native::accelerated_available()
             }
-            #[cfg(not(feature = "gpu"))]
+            #[cfg(not(feature = "gpu_native"))]
             {
                 false
             }
         };
-        #[cfg(feature = "gpu")]
+        #[cfg(feature = "gpu_native")]
         let accelerated =
-            accelerated && view.gpu_driver_generation == crate::gpu_driver::generation();
+            accelerated && view.gpu_driver_generation == crate::gpu_native::generation();
         if accelerated {
             view.render_target
         } else {
@@ -1517,8 +1519,8 @@ fn resize_view(view: &mut View, width: u32, height: u32, scale: f64) {
     view.width = width;
     view.height = height;
     view.config.initial_device_scale = scale;
-    #[cfg(feature = "gpu")]
-    crate::gpu_driver::destroy_cpu_view(view);
+    #[cfg(feature = "gpu_native")]
+    crate::gpu_native::destroy_cpu_view(view);
     view.render_target = ULRenderTarget {
         is_empty: true,
         width,

@@ -14,6 +14,12 @@ pub mod events;
 pub mod gpu;
 #[cfg(feature = "gpu")]
 pub mod gpu_driver;
+#[cfg(feature = "gpu_native")]
+pub mod gpu_native;
+#[cfg(feature = "opengl")]
+pub mod gpu_opengl;
+#[cfg(feature = "vulkan")]
+pub mod gpu_vulkan;
 #[cfg(feature = "javascript")]
 pub mod javascript;
 #[cfg(feature = "javascript")]

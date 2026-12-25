@@ -811,6 +811,8 @@ dependencies = [
 name = "neo-ultralight"
 version = "0.1.0"
 dependencies = [
+ "ash",
+ "glow",
  "litehtml",
  "pollster",
  "rquickjs",

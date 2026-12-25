@@ -6,9 +6,13 @@
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use std::mem::{align_of, offset_of, size_of};
 
+#[cfg(feature = "javascript")]
 use neo_ultralight::javascript::*;
+#[cfg(feature = "javascript")]
 use neo_ultralight::javascript_class::*;
+#[cfg(feature = "javascript")]
 use neo_ultralight::javascript_java::*;
+#[cfg(feature = "javascript")]
 use neo_ultralight::javascript_object::*;
 
 macro_rules! export {
@@ -17,6 +21,7 @@ macro_rules! export {
     };
 }
 
+#[cfg(feature = "javascript")]
 #[test]
 fn upstream_jni_exports_have_the_expected_c_signatures() {
     export!(JSStringCreateWithUTF8CString: (*const c_char) -> JSStringRef);
@@ -126,6 +131,61 @@ fn gpu_exports_have_the_expected_c_signatures() {
     export!(neoGpuDriverDestroyView: (usize));
 }
 
+#[cfg(feature = "gpu_native")]
+#[test]
+fn native_gpu_exports_have_the_expected_c_signatures() {
+    use neo_ultralight::gpu_native::*;
+    use neo_ultralight::types::ULView;
+
+    export!(neoGpuGetViewFrame: (ULView, *mut *mut c_char) -> NeoGpuFrame);
+    export!(neoGpuDriverDisable: ());
+    export!(neoGpuDriverDisableWgpu: ());
+    export!(neoGpuFreeError: (*mut c_char));
+    assert_eq!(offset_of!(NeoGpuFrame, view_key), 8);
+    assert_eq!(
+        offset_of!(NeoGpuFrame, texture),
+        offset_of!(NeoGpuFrame, synchronization) - 8
+    );
+    assert_eq!(
+        offset_of!(NeoGpuFrame, serial),
+        size_of::<NeoGpuFrame>() - 8
+    );
+    assert_eq!(
+        size_of::<NeoGpuFrame>(),
+        if size_of::<usize>() == 8 { 80 } else { 72 }
+    );
+}
+
+#[cfg(feature = "opengl")]
+#[test]
+fn opengl_exports_have_the_expected_c_signatures() {
+    use neo_ultralight::gpu_native::*;
+    use neo_ultralight::gpu_opengl::OpenGlConfig;
+    use neo_ultralight::types::ULView;
+
+    export!(neoGpuUseOpenGL: (*const OpenGlConfig, *mut *mut c_char) -> bool);
+    export!(neoGpuOpenGLReleaseFrame: (ULView, u64, u64, *mut *mut c_char) -> bool);
+    assert_eq!(offset_of!(OpenGlConfig, is_current), 3 * size_of::<usize>());
+    assert_eq!(size_of::<OpenGlConfig>(), 4 * size_of::<usize>());
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_exports_have_the_expected_c_signatures() {
+    use neo_ultralight::gpu_native::*;
+    use neo_ultralight::gpu_vulkan::VulkanConfig;
+
+    export!(neoGpuUseVulkan: (*const VulkanConfig, *mut *mut c_char) -> bool);
+    assert_eq!(
+        offset_of!(VulkanConfig, get_instance_proc_addr),
+        if size_of::<usize>() == 8 { 48 } else { 24 }
+    );
+    assert_eq!(
+        size_of::<VulkanConfig>(),
+        if size_of::<usize>() == 8 { 56 } else { 28 }
+    );
+}
+
 #[test]
 fn public_value_types_match_the_c_headers() {
     use neo_ultralight::types::*;
@@ -147,6 +207,7 @@ fn public_value_types_match_the_c_headers() {
     assert_eq!(ULBitmapFormat::Rgba32f as c_int, 9);
 }
 
+#[cfg(feature = "javascript")]
 #[test]
 fn jni_constants_and_class_layout_match_the_c_abi() {
     assert_eq!(size_of::<JSType>(), size_of::<c_int>());

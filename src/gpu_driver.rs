@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::mem::offset_of;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 thread_local! {
@@ -371,7 +371,7 @@ struct Pipelines {
     transform_layout: wgpu::BindGroupLayout,
 }
 
-struct WgpuDriver {
+pub(crate) struct WgpuDriver {
     context: GpuContext,
     // FillPath does not sample a texture, but its pipeline still declares the
     // shared texture layout at group 0. Keep a private neutral binding for it.
@@ -406,7 +406,7 @@ fn gpu_buffer(
 }
 
 impl WgpuDriver {
-    fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         let context = GpuContext::new().map_err(|error| error.message().to_owned())?;
         let device = context.device();
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1264,7 +1264,9 @@ enum IdKind {
 // Callback re-entry observes the active driver for its entire synchronous call.
 static DRIVER: LazyLock<Mutex<ActiveDriver>> = LazyLock::new(|| Mutex::new(ActiveDriver::empty()));
 static DRIVER_GENERATION: AtomicU64 = AtomicU64::new(0);
-static DEFERRED_DESTROY: LazyLock<Mutex<Vec<usize>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static LEGACY_DISABLE_PENDING: AtomicBool = AtomicBool::new(false);
+static DEFERRED_DESTROY: LazyLock<Mutex<Vec<(usize, u64)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 
 fn synchronize(driver: &ActiveDriver, begin: bool) {
     let callback = if begin {
@@ -1285,10 +1287,8 @@ fn finish_synchronize(driver: &mut ActiveDriver) {
     drain_deferred(driver);
     synchronize(driver, false);
     driver.synchronizing = false;
-}
-
-pub(crate) fn generation() -> u64 {
-    DRIVER_GENERATION.load(Ordering::Acquire)
+    // The caller still owns DRIVER. A re-entrant disable is retried by the
+    // next public operation after this guard has been released.
 }
 
 fn defer_destroy(driver: &mut ActiveDriver, key: usize) {
@@ -1298,10 +1298,11 @@ fn defer_destroy(driver: &mut ActiveDriver, key: usize) {
 }
 
 fn view_destroy_requested(driver: &ActiveDriver, key: usize) -> bool {
+    let generation = DRIVER_GENERATION.load(Ordering::Acquire);
     driver.pending_destroys.contains(&key)
         || DEFERRED_DESTROY
             .lock()
-            .is_ok_and(|pending| pending.contains(&key))
+            .is_ok_and(|pending| pending.contains(&(key, generation)))
 }
 
 fn replace_driver(driver: &mut ActiveDriver, replacement: ActiveDriver) {
@@ -1314,16 +1315,23 @@ fn replace_driver(driver: &mut ActiveDriver, replacement: ActiveDriver) {
     }
     // Retire all resources and nested removal requests inside this interval.
     finish_synchronize(driver);
+    DRIVER_GENERATION.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut pending) = DEFERRED_DESTROY.lock() {
+        pending.clear();
+    }
+    LEGACY_DISABLE_PENDING.store(false, Ordering::Release);
     let mut replacement = replacement;
     std::mem::swap(driver, &mut replacement);
-    DRIVER_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 fn drain_deferred(driver: &mut ActiveDriver) {
     loop {
         if let Ok(mut external) = DEFERRED_DESTROY.lock() {
-            for key in external.drain(..) {
-                defer_destroy(driver, key);
+            let generation = DRIVER_GENERATION.load(Ordering::Acquire);
+            for (key, request_generation) in external.drain(..) {
+                if request_generation == generation {
+                    defer_destroy(driver, key);
+                }
             }
         }
         let pending = std::mem::take(&mut driver.pending_destroys);
@@ -1367,13 +1375,24 @@ pub extern "C" fn ulPlatformSetGPUDriver(gpu_driver: ULGPUDriver) {
             ..ActiveDriver::empty()
         },
     );
+    drop(driver);
+    // A later external registration must not leave the native backend selected.
+    crate::gpu_native::legacy_changed();
+}
+
+/// Check the legacy registry without recursively querying native availability.
+pub(crate) fn legacy_available() -> bool {
+    // A busy mutex means an active synchronous callback, not a CPU-only View.
+    DRIVER.try_lock().map_or(true, |driver| driver.available())
 }
 
 /// True when either a complete external driver or the built-in wgpu driver is active.
 pub fn accelerated_available() -> bool {
     // A callback may query this while the driver's non-reentrant mutex is held.
     // The active driver remains installed for the entire synchronous render.
-    DRIVER.try_lock().map_or(true, |driver| driver.available())
+    DRIVER.try_lock().map_or(true, |driver| {
+        driver.available() || crate::gpu_native::accelerated_available()
+    })
 }
 
 fn create_bitmap(
@@ -1485,7 +1504,7 @@ pub fn render_cpu_view(
     let mut driver = DRIVER
         .try_lock()
         .map_err(|_| "GPUDriver is busy or its lock was poisoned".to_owned())?;
-    if !driver.available() {
+    if !driver.available() || LEGACY_DISABLE_PENDING.load(Ordering::Acquire) {
         return Err("no complete GPUDriver is registered".into());
     }
     driver.failure = None;
@@ -1660,9 +1679,9 @@ pub fn render_cpu_view(
     // requests destruction, the next synchronized operation drains it.
     let destroyed = destroyed
         || !driver.views.contains_key(&key)
-        || DEFERRED_DESTROY
-            .lock()
-            .is_ok_and(|pending| pending.contains(&key));
+        || DEFERRED_DESTROY.lock().is_ok_and(|pending| {
+            pending.contains(&(key, DRIVER_GENERATION.load(Ordering::Acquire)))
+        });
     if let Some(error) = failed {
         return Err(error);
     }
@@ -1704,13 +1723,16 @@ pub fn destroy_cpu_view(view_key: ULView) {
             drain_deferred(&mut driver);
             synchronize(&driver, false);
             driver.synchronizing = false;
+            // LEGACY_DISABLE_PENDING is drained after releasing DRIVER by
+            // the next availability check or public render/disable call.
         }
         Err(std::sync::TryLockError::WouldBlock) => {
             // A GPUDriver callback can destroy its View while this thread holds
             // DRIVER. The outer synchronized interval drains this queue.
+            let request = (view_key as usize, DRIVER_GENERATION.load(Ordering::Acquire));
             let _ = DEFERRED_DESTROY.lock().map(|mut pending| {
-                if !pending.contains(&(view_key as usize)) {
-                    pending.push(view_key as usize);
+                if !pending.contains(&request) {
+                    pending.push(request);
                 }
             });
         }
@@ -1747,38 +1769,43 @@ fn ffi_result<T>(error: *mut *mut c_char, default: T, f: impl FnOnce() -> Result
     }
 }
 
-/// Select the built-in DX12/wgpu driver. This creates the device immediately so
-/// configuration failure is reported before an accelerated View is rendered.
-///
-/// # Safety
-/// `error` must be null or a writable `*mut c_char` out-pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn neoGpuDriverUseWgpu(error: *mut *mut c_char) -> bool {
-    ffi_result(error, false, || {
-        let native = WgpuDriver::new()?;
-        let mut driver = DRIVER
-            .try_lock()
-            .map_err(|_| "GPUDriver lock was poisoned or busy".to_owned())?;
-        replace_driver(
-            &mut driver,
-            ActiveDriver {
-                native: Some(native),
-                ..ActiveDriver::empty()
-            },
-        );
-        Ok(true)
-    })
+/// Select the legacy DX12/wgpu implementation. The public C export lives in
+/// `gpu_native` so all backends share one View generation.
+pub(crate) fn use_wgpu() -> Result<(), String> {
+    let native = WgpuDriver::new()?;
+    let mut driver = DRIVER
+        .try_lock()
+        .map_err(|_| "GPUDriver lock was poisoned or busy".to_owned())?;
+    replace_driver(
+        &mut driver,
+        ActiveDriver {
+            native: Some(native),
+            ..ActiveDriver::empty()
+        },
+    );
+    Ok(())
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn neoGpuDriverDisableWgpu() {
+pub(crate) fn retire_legacy_driver() -> Result<(), String> {
+    LEGACY_DISABLE_PENDING.store(true, Ordering::Release);
+    let mut driver = DRIVER
+        .try_lock()
+        .map_err(|_| "cannot switch GPU backend during a legacy callback/render".to_owned())?;
+    replace_driver(&mut driver, ActiveDriver::empty());
+    Ok(())
+}
+
+pub(crate) fn disable_legacy_driver() {
+    LEGACY_DISABLE_PENDING.store(true, Ordering::Release);
     if in_external_callback() {
         return;
     }
-    if let Ok(mut driver) = DRIVER.lock() {
+    if let Ok(mut driver) = DRIVER.try_lock() {
         replace_driver(&mut driver, ActiveDriver::empty());
     }
 }
+
+pub use crate::gpu_native::{neoGpuDriverDisableWgpu, neoGpuDriverUseWgpu};
 
 /// # Safety
 /// `bgra_pixels` must be readable for `size` bytes with `row_bytes` stride.

@@ -660,22 +660,10 @@ pub unsafe extern "C" fn neoGpuTextureReadback(
     })
     .unwrap_or(false)
 }
-
-/// Free an error string returned through any `neoGpu*` error out-parameter.
-///
-/// # Safety
-/// `error` must be null or a string allocated by this module, freed exactly once.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn neoGpuFreeError(error: *mut c_char) {
-    if !error.is_null() {
-        // SAFETY: The caller returns ownership of this exact CString exactly once.
-        drop(unsafe { CString::from_raw(error) });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu_native::neoGpuFreeError;
 
     #[test]
     fn layout_validates_size_and_last_row() {

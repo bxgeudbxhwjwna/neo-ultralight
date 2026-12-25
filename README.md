@@ -7,6 +7,7 @@
 - `html`（默认）：litehtml 负责 HTML/CSS 布局，litehtml/tiny-skia 在 **CPU** 上生成 BGRA8 像素。
 - `javascript`（默认）：通过 rquickjs 使用 QuickJS，提供脚本执行及部分 JavaScriptCore/JNI 所需接口。
 - `gpu`（可选，仅 Direct3D 12）：wgpu 提供 BGRA8 纹理上传、回读、GPUDriver ABI 及显示路径；`include/neo_ultralight/gpu.h` 是独立 C 接口。
+- `opengl` / `vulkan`（可选）：复用游戏当前 GL context 或 Vulkan device，输出真实共享 `GLuint`/`VkImage`，用 GPU fence/timeline semaphore 交接帧。游戏直接采样 UI，画面合成无需经过 CPU；详见 [`docs/GPU_BACKENDS.md`](docs/GPU_BACKENDS.md)。
 - `include/` 与 `compat/cpp/` 提供 C API 及供 Ultralight Java Reborn JNI 编译使用的部分 C++ 头文件。
 
 **启用 `gpu` 也不等于 GPU HTML 栅格化**：HTML/CSS 仍先在 CPU 栅格化，GPU 路径负责后续纹理处理和显示，且没有自动创建交换链。完整浏览器 API/DOM、网络与存储栈、复杂 CSS 滤镜、完整 GPUDriver 着色器以及多线程渲染均未完成，不能按完整浏览器能力使用。

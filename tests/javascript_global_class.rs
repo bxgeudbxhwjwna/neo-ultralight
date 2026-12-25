@@ -1,3 +1,5 @@
+#![cfg(feature = "javascript")]
+
 use core::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
