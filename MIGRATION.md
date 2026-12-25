@@ -4,7 +4,7 @@
 
 ## 最短恢复路径
 
-1. 安装 Git 和 Rustup，将 Rust stable 的 `x86_64-pc-windows-gnu` toolchain 设为默认。当前源码要求 Rust 1.87 或更新版本。
+1. 安装 Git 和 Rustup，将 Rust stable 的 `x86_64-pc-windows-gnu` toolchain 设为默认。当前源码要求 Rust 1.101 或更新版本。
 2. 安装 **MSYS2**，打开 **MSYS2 UCRT64** 终端并安装 GNU C/C++17 工具链：
 
    ```sh
@@ -26,7 +26,7 @@
 
 ## 云端包含与不包含的内容
 
-- 包含：Rust 源码、固定依赖锁文件、本地 `third_party/litehtml-sys` 源码、C/C++ 头文件兼容层、Java Reborn 补丁、测试、示例和文档。无需复制旧机器的 `target/`。
+- 包含：Rust 源码、固定依赖锁文件、C/C++ 头文件兼容层、Java Reborn 补丁、测试、示例和文档。`litehtml-sys` 直接使用 crates.io 的上游源码，无需复制旧机器的 `target/`。
 - 不包含：GitHub 凭据、Rust/MinGW/JDK 安装、Cargo 下载缓存、旧会话临时目录中的 Java 验证工程、`target/` 构建产物、Java 崩溃日志和约 565 MiB 的 `.mdmp` 转储。凭据不应写入 Git；工具链需在新设备重新安装。
 - 本仓库不内嵌 Ultralight Java Reborn 上游源码。Java 对接时需另行克隆其固定提交 `6c41e6c0db629f9e3703c14bb6a56e5e661f6261`，然后按 `compat/ultralight-java-reborn/README.md` 应用补丁。
 

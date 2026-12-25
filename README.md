@@ -14,7 +14,7 @@
 
 ## 直接运行
 
-新设备恢复、工具链准备和迁移范围见 [`MIGRATION.md`](MIGRATION.md)。安装 Rust 1.87+ 和匹配的 C/C++17 工具链后，在仓库根目录执行：
+新设备恢复、工具链准备和迁移范围见 [`MIGRATION.md`](MIGRATION.md)。安装 Rust 1.101+ 和匹配的 C/C++17 工具链后，在仓库根目录执行：
 
 ```sh
 cargo run --locked --example smoke
@@ -24,7 +24,7 @@ cargo run --locked --example smoke
 
 ## Windows 构建与测试
 
-需要 Rust 1.87 或更新版本，以及与 Rust target 匹配的 C/C++17 工具链；litehtml 和 QuickJS 的本地编译也依赖该工具链。以下命令在仓库根目录执行：
+需要 Rust 1.101 或更新版本，以及与 Rust target 匹配的 C/C++17 工具链；litehtml 和 QuickJS 的本地编译也依赖该工具链。以下命令在仓库根目录执行：
 
 ```powershell
 # 默认：html + javascript
