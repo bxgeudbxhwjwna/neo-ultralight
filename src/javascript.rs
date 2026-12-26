@@ -288,10 +288,70 @@ pub fn create_context() -> *mut c_void {
     })
 }
 
+/// Evaluate classic page scripts with one CPU budget and without coercing their results.
+#[cfg(all(feature = "html", any(feature = "http", feature = "https")))]
+pub(crate) fn run_page_scripts(
+    ctx: *mut c_void,
+    scripts: Vec<String>,
+    mut is_current: impl FnMut() -> bool,
+) {
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" fn interrupt(_: *mut qjs::JSContext, user: *mut c_void) -> std::ffi::c_int {
+        // SAFETY: The deadline lives until ResetInterrupt removes the callback.
+        i32::from(Instant::now() >= unsafe { *user.cast::<Instant>() })
+    }
+    struct ResetInterrupt(*mut qjs::JSRuntime);
+    impl Drop for ResetInterrupt {
+        fn drop(&mut self) {
+            // SAFETY: The retained context keeps this private runtime alive.
+            unsafe { qjs::JS_SetInterruptHandler(self.0, None, ptr::null_mut()) };
+        }
+    }
+    let ctx = ctx.cast::<NeoJSGlobalContext>();
+    if ctx.is_null() { return; }
+    // SAFETY: Retain the live View context before executing any host callbacks.
+    // This owned reference also outlives the interrupt handler guard below.
+    let global = unsafe {
+        Arc::increment_strong_count(ctx);
+        Arc::from_raw(ctx)
+    };
+    let raw_ctx = raw_context(&global);
+    let mut deadline = Instant::now() + Duration::from_secs(2);
+    // SAFETY: This runtime belongs to the retained page context. The handler is
+    // removed before the stack deadline and the retained context are dropped.
+    let _reset = unsafe {
+        let runtime = qjs::JS_GetRuntime(raw_ctx);
+        qjs::JS_SetInterruptHandler(runtime, Some(interrupt), (&mut deadline as *mut Instant).cast());
+        ResetInterrupt(runtime)
+    };
+    for script in scripts {
+        if !is_current() || Instant::now() >= deadline { break; }
+        let result = eval_raw(&global, &script, qjs::JS_UNDEFINED);
+        // SAFETY: The evaluation result and any pending exception belong to raw_ctx.
+        unsafe {
+            if qjs::JS_IsException(result) {
+                qjs::JS_FreeValue(raw_ctx, qjs::JS_GetException(raw_ctx));
+            } else {
+                qjs::JS_FreeValue(raw_ctx, result);
+            }
+        }
+    }
+}
+
 /// Evaluate source and return the JavaScript string coercion of its result.
 pub fn eval_string(ctx: *mut c_void, script: &str) -> Result<String, String> {
-    let global =
-        unsafe { context_ref(ctx.cast()) }.ok_or_else(|| "null JavaScript context".to_owned())?;
+    let ctx = ctx.cast::<NeoJSGlobalContext>();
+    if ctx.is_null() {
+        return Err("null JavaScript context".to_owned());
+    }
+    // SAFETY: The caller supplies a live context. Retain it across host callbacks
+    // which may navigate the View and release its reference.
+    let owned = unsafe {
+        Arc::increment_strong_count(ctx);
+        Arc::from_raw(ctx)
+    };
+    let global = &*owned;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let raw = eval_raw(global, script, qjs::JS_UNDEFINED);
         if unsafe { qjs::JS_IsException(raw) } {

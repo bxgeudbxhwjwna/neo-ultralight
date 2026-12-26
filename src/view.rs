@@ -258,10 +258,40 @@ impl Drop for Session {
     }
 }
 
-struct HistoryEntry {
-    html: String,
-    url: String,
-    title: String,
+#[derive(Clone)]
+enum PageSource {
+    Html { html: std::sync::Arc<str>, base_url: String },
+    #[cfg(any(feature = "http", feature = "https"))]
+    Network(String),
+}
+
+impl PageSource {
+    fn html(html: String, base_url: String) -> Self {
+        Self::Html { html: html.into(), base_url }
+    }
+
+    fn url(&self) -> &str {
+        match self {
+            Self::Html { base_url, .. } => base_url,
+            #[cfg(any(feature = "http", feature = "https"))]
+            Self::Network(url) => url,
+        }
+    }
+
+    #[cfg(any(feature = "http", feature = "https"))]
+    fn uses_network(&self) -> bool {
+        match self {
+            Self::Html { base_url, .. } => crate::network::is_web_url(base_url),
+            Self::Network(_) => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HistoryAction {
+    Push,
+    Keep,
+    Traverse(usize),
 }
 
 #[cfg(not(feature = "html"))]
@@ -289,12 +319,13 @@ pub struct View {
     width: u32,
     height: u32,
     surface: Box<BitmapSurface>,
-    html: String,
+    html: std::sync::Arc<str>,
+    source: PageSource,
     url: String,
     title: String,
     #[cfg(feature = "html")]
     document: Option<crate::document::Document>,
-    history: Vec<HistoryEntry>,
+    history: Vec<PageSource>,
     history_index: usize,
     loading: bool,
     settled: bool,
@@ -514,44 +545,118 @@ impl View {
         unsafe { crate::string::ulDestroyString(url) };
     }
 
-    fn load(this: ULView, html: String, url: String, add_to_history: bool) {
+    #[cfg(any(feature = "http", feature = "https"))]
+    fn fail_navigation(this: ULView, url: &str, error: crate::network::NetworkError) {
+        // SAFETY: This navigation still owns the live View operation.
+        unsafe { (*this).loading = false };
+        let args = [owned_string(url), owned_string(&error.message), owned_string("neo-ultralight.network")];
+        invoke_callback(this, |view| &view.fail_loading, |call| {
+            // SAFETY: Registration guarantees the ABI and args live through the call.
+            unsafe {
+                let callback: FailLoadingCallback = std::mem::transmute(call.function);
+                callback(call.user_data, this, MAIN_FRAME_ID, true, args[0], args[1], args[2], error.code);
+            }
+        });
+        for arg in args {
+            // SAFETY: Each string is owned by this invocation.
+            unsafe { crate::string::ulDestroyString(arg) };
+        }
+    }
+
+    fn load(this: ULView, source: PageSource, history: HistoryAction) {
         let view = unsafe { &mut *this };
         view.navigation_generation = view.navigation_generation.wrapping_add(1);
         let generation = view.navigation_generation;
-        if add_to_history {
-            if view.history_index + 1 < view.history.len() {
-                view.history.truncate(view.history_index + 1);
-            }
-            view.history.push(HistoryEntry {
-                html: html.clone(),
-                url: url.clone(),
-                title: String::new(),
-            });
-            view.history_index = view.history.len() - 1;
-        }
         view.loading = true;
         view.settled = false;
+        #[cfg(any(feature = "http", feature = "https"))]
+        let uses_network = source.uses_network();
+        #[cfg(not(any(feature = "http", feature = "https")))]
+        let uses_network = false;
+        let requested_url = source.url();
+        // Keep legacy URL notifications for offline HTML; network navigations commit
+        // their final URL only after the main response and document have succeeded.
+        if !uses_network {
+            View::set_url(this, requested_url.to_owned());
+            if !navigation_current(this, generation) { return; }
+        }
+        View::notify_load(this, |view| &view.begin_loading, requested_url);
+        if !navigation_current(this, generation) { return; }
+        #[cfg(any(feature = "http", feature = "https"))]
+        let mut network = uses_network.then(crate::network::PageNetwork::new);
+        let (html, url) = match &source {
+            PageSource::Html { html, base_url } => (html.clone(), base_url.clone()),
+            #[cfg(any(feature = "http", feature = "https"))]
+            PageSource::Network(url) => match network.as_mut().unwrap().document(url) {
+                Ok(response) => (crate::network::text(&response.body).into(), response.final_url.into()),
+                Err(error) => return View::fail_navigation(this, url, error),
+            },
+        };
+        // SAFETY: Checked after the last external callback; the network client
+        // and litehtml resource loader do not call host code.
+        let view = unsafe { &mut *this };
+        let javascript_enabled = view.config.enable_javascript;
+        #[cfg(feature = "html")]
+        #[cfg(any(feature = "http", feature = "https"))]
+        let (document, scripts) = if let Some(network) = network {
+            let Some((document, scripts)) = crate::document::Document::load_web(
+                &html, &url, network, view.width, view.height, javascript_enabled,
+            ) else {
+                return View::fail_navigation(this, &url, crate::network::NetworkError::new("Could not parse HTML document"));
+            };
+            (Some(document), scripts)
+        } else {
+            (crate::document::Document::load(&html, &url), Vec::new())
+        };
+        #[cfg(all(feature = "html", not(any(feature = "http", feature = "https"))))]
+        let document = crate::document::Document::load(&html, &url);
+        #[cfg(all(feature = "html", not(feature = "javascript"), any(feature = "http", feature = "https")))]
+        let _ = scripts;
+        match history {
+            HistoryAction::Push => {
+                view.history.truncate(view.history_index + 1);
+                view.history.push(source.clone());
+                view.history_index = view.history.len() - 1;
+            }
+            HistoryAction::Traverse(index) => view.history_index = index,
+            HistoryAction::Keep => {}
+        }
+        let reset_context = uses_network || {
+            #[cfg(any(feature = "http", feature = "https"))]
+            { view.source.uses_network() }
+            #[cfg(not(any(feature = "http", feature = "https")))]
+            { false }
+        };
+        view.source = source;
+        view.html = html;
+        #[cfg(feature = "html")]
+        { view.document = document; }
         view.scroll_x = 0;
         view.scroll_y = 0;
         view.input_focused = false;
-        View::set_url(this, url.clone());
-        if !navigation_current(this, generation) {
-            return;
-        }
-        View::notify_load(this, |view| &view.begin_loading, &url);
-        if !navigation_current(this, generation) {
-            return;
-        }
-        // SAFETY: A current navigation guarantees the View has not been destroyed.
-        let view = unsafe { &mut *this };
-        view.html = html;
-        #[cfg(feature = "html")]
-        {
-            view.document = crate::document::Document::load(&view.html, &url);
-        }
         view.needs_paint = true;
-        if view.config.enable_javascript {
+        #[cfg(not(feature = "javascript"))]
+        let _ = reset_context;
+        #[cfg(feature = "javascript")]
+        if reset_context {
+            let old = std::mem::replace(&mut view.js_context, ptr::null_mut());
+            // SAFETY: The View is releasing its owned reference. A running script
+            // may hold an additional reference across a reentrant navigation.
+            unsafe { crate::javascript::JSGlobalContextRelease(old) };
+        }
+        if !navigation_current(this, generation) { return; }
+        if uses_network {
+            View::set_url(this, url.clone());
+            if !navigation_current(this, generation) { return; }
+        }
+        if javascript_enabled {
             View::notify_load(this, |view| &view.window_ready, &url);
+        }
+        #[cfg(all(feature = "html", feature = "javascript", any(feature = "http", feature = "https")))]
+        if navigation_current(this, generation) && !scripts.is_empty() {
+            // SAFETY: The current navigation guarantees a live View.
+            let context = unsafe { ulViewGetJSContext(this) };
+            crate::javascript::run_page_scripts(context, scripts, || navigation_current(this, generation));
         }
         if !navigation_current(this, generation) {
             return;
@@ -566,16 +671,11 @@ impl View {
             .unwrap_or_default();
         #[cfg(not(feature = "html"))]
         let title = parse_document(&view.html, view.config.background_color).title;
-        View::set_title(this, title.clone());
+        View::set_title(this, title);
         if !navigation_current(this, generation) {
             return;
         }
-        // SAFETY: Checked immediately after the external callback returned.
-        let view = unsafe { &mut *this };
-        if add_to_history {
-            if let Some(entry) = view.history.get_mut(view.history_index) {
-                entry.title = title;
-            }
+        if matches!(history, HistoryAction::Push | HistoryAction::Traverse(_)) {
             invoke_callback(
                 this,
                 |view| &view.update_history,
@@ -590,9 +690,6 @@ impl View {
         if !navigation_current(this, generation) {
             return;
         }
-        // SAFETY: Checked immediately after the external callback returned.
-        #[cfg(not(feature = "html"))]
-        let view = unsafe { &mut *this };
         View::notify_load(this, |view| &view.dom_ready, &url);
         if !navigation_current(this, generation) {
             return;
@@ -630,14 +727,8 @@ impl View {
         if offset == 0 || index >= view.history.len() {
             return;
         }
-        view.history_index = index;
-        let entry = &view.history[index];
-        let (html, url, title) = (entry.html.clone(), entry.url.clone(), entry.title.clone());
-        let generation = unsafe { (*this).navigation_generation.wrapping_add(1) };
-        View::load(this, html, url, false);
-        if navigation_current(this, generation) {
-            View::set_title(this, title);
-        }
+        let source = view.history[index].clone();
+        View::load(this, source, HistoryAction::Traverse(index));
     }
 }
 
@@ -1214,7 +1305,8 @@ pub unsafe extern "C" fn ulCreateView(
         gpu_driver_generation: crate::gpu_native::generation(),
         config,
         surface: Box::new(surface),
-        html: String::new(),
+        html: "".into(),
+        source: PageSource::html(String::new(), String::new()),
         url: String::new(),
         title: String::new(),
         #[cfg(feature = "html")]
@@ -1447,7 +1539,8 @@ pub unsafe extern "C" fn ulViewLoadHTMLWithParams(
         let (html, url) = (string(html_string), string(url));
         if let Some(view_ref) = unsafe { view.as_mut() } {
             view_ref.operation_depth += 1;
-            View::load(view, html, url, add_to_history);
+            let history = if add_to_history { HistoryAction::Push } else { HistoryAction::Keep };
+            View::load(view, PageSource::html(html, url), history);
             finish_view_operation(view);
         }
     });
@@ -1461,14 +1554,17 @@ pub unsafe extern "C" fn ulViewLoadURL(view: ULView, url_string: ULString) {
         let url = string(url_string);
         if let Some(view_ref) = unsafe { view.as_mut() } {
             view_ref.operation_depth += 1;
-            // Network/file fetching is intentionally outside this minimal backend.
-            // Keep a truthful, visible placeholder instead of claiming a web load.
-            let html = format!(
-                "<html><head><title>{}</title></head><body><h1>{}</h1><p>URL loading is not available in this lightweight HTML backend.</p></body></html>",
-                escape_html(&url),
-                escape_html(&url)
-            );
-            View::load(view, html, url, true);
+            #[cfg(any(feature = "http", feature = "https"))]
+            let source = PageSource::Network(url);
+            #[cfg(not(any(feature = "http", feature = "https")))]
+            let source = {
+                let escaped = escape_html(&url);
+                let html = format!(
+                    "<html><head><title>{escaped}</title></head><body><h1>{escaped}</h1><p>URL loading is not available in this lightweight HTML backend.</p></body></html>"
+                );
+                PageSource::html(html, url)
+            };
+            View::load(view, source, HistoryAction::Push);
             finish_view_operation(view);
         }
     });
@@ -1709,8 +1805,8 @@ pub unsafe extern "C" fn ulViewReload(view: ULView) {
         return;
     };
     view_ref.operation_depth += 1;
-    let (html, url) = (view_ref.html.clone(), view_ref.url.clone());
-    View::load(view, html, url, false);
+    let source = view_ref.source.clone();
+    View::load(view, source, HistoryAction::Keep);
     finish_view_operation(view);
 }
 
@@ -2002,6 +2098,7 @@ pub unsafe extern "C" fn ulViewSetCompositorDebugInfoEnabled(view: ULView, enabl
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ulViewCancelDownload(_view: ULView, _id: u32) {}
 
+#[cfg(not(any(feature = "http", feature = "https")))]
 fn escape_html(value: &str) -> String {
     value
         .replace('&', "&amp;")

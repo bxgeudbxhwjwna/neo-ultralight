@@ -16,6 +16,7 @@ links = "litehtml"
 [features]
 default = ["vendored"]
 vendored = []
+page-scripts = ["vendored"]
 buildtime-bindgen = ["bindgen"]
 
 [build-dependencies]

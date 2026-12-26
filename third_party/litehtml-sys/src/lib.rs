@@ -7,6 +7,23 @@
 
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
+#[cfg(feature = "page-scripts")]
+extern "C" {
+    /// Enumerate script nodes in source order. Callbacks run synchronously;
+    /// all string parameters are NUL-terminated and valid only during the call.
+    pub fn neo_collect_page_scripts(
+        html: *const std::ffi::c_char,
+        len: usize,
+        callback: extern "C" fn(
+            *mut std::ffi::c_void,
+            *const std::ffi::c_char,
+            *const std::ffi::c_char,
+            *const std::ffi::c_char,
+        ),
+        user: *mut std::ffi::c_void,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -151,8 +151,12 @@ fn build_vendored(engine_dir: &Path, csrc_dir: &Path) {
     // Each build emits its link line: dependents first
 
     // C wrapper (C++17)
-    cpp()
-        .file(csrc_dir.join("litehtml_c.cpp"))
+    let mut wrapper = cpp();
+    wrapper.file(csrc_dir.join("litehtml_c.cpp"));
+    if env::var_os("CARGO_FEATURE_PAGE_SCRIPTS").is_some() {
+        wrapper.file(csrc_dir.join("page_scripts.cpp"));
+    }
+    wrapper
         .include(&litehtml_include)
         .include(&gumbo_include)
         .compile("litehtml_c");

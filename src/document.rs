@@ -4,20 +4,63 @@
 //! pinned on the heap and the document is explicitly destroyed before it.
 #![cfg(feature = "html")]
 
-use litehtml::pixbuf::PixbufContainer;
+#[cfg(not(any(feature = "http", feature = "https")))]
+use litehtml::pixbuf::PixbufContainer as Container;
+#[cfg(any(feature = "http", feature = "https"))]
+use crate::network::resource::Container;
 use litehtml::{Document as LiteDocument, DocumentContainer, DrawContext, Position};
 use std::ptr::NonNull;
 
 pub struct Document {
     // This declaration order is intentional; Drop also enforces it explicitly.
     inner: Option<LiteDocument<'static>>,
-    container: NonNull<PixbufContainer>,
+    container: NonNull<Container>,
     pub title: String,
 }
 
 impl Document {
-    pub fn load(html: &str, _base_url: &str) -> Option<Self> {
-        let container = NonNull::new(Box::into_raw(Box::new(PixbufContainer::new(1, 1))))?;
+    pub fn load(html: &str, base_url: &str) -> Option<Self> {
+        #[cfg(any(feature = "http", feature = "https"))]
+        let container = Container::new(base_url, None, 1, 1);
+        #[cfg(not(any(feature = "http", feature = "https")))]
+        let container = { let _ = base_url; Container::new(1, 1) };
+        Self::parse(html, container)
+    }
+
+    #[cfg(any(feature = "http", feature = "https"))]
+    pub(crate) fn load_web(
+        html: &str,
+        url: &str,
+        network: crate::network::PageNetwork,
+        width: u32,
+        height: u32,
+        javascript: bool,
+    ) -> Option<(Self, Vec<String>)> {
+        let input = html.replace('\0', "\u{fffd}");
+        let mut document = Self::parse(&input, Container::new(url, Some(network), width, height))?;
+        // Discover viewport-dependent images during the initial layout, before
+        // any host callback or rendering. No later render can start network I/O.
+        let inner = document.inner.as_mut()?;
+        inner.render(width.max(1) as f32);
+        // SAFETY: These container operations do not re-enter litehtml.
+        let scripts = unsafe {
+            inner.with_container_mut(|container| {
+                // The trait object was created from exactly this concrete type in parse().
+                let container = &mut *(std::ptr::from_mut(container) as *mut Container);
+                container.load_pending_images();
+                #[cfg(feature = "javascript")]
+                let scripts = if javascript { container.page_scripts(&input) } else { Vec::new() };
+                #[cfg(not(feature = "javascript"))]
+                let scripts = { let _ = javascript; Vec::new() };
+                container.finish_network();
+                scripts
+            })
+        };
+        Some((document, scripts))
+    }
+
+    fn parse(html: &str, container: Container) -> Option<Self> {
+        let container = NonNull::new(Box::into_raw(Box::new(container)))?;
         // SAFETY: the allocation stays pinned until after `inner` is destroyed.
         let container_ref: &mut dyn DocumentContainer = unsafe { &mut *container.as_ptr() };
         // SAFETY: Drop releases `inner` before its uniquely-owned container.
@@ -55,10 +98,11 @@ impl Document {
         // SAFETY: resizing does not call back into the document. No other
         // container operation is performed until this borrow has ended.
         unsafe {
-            inner.with_container_mut(|_| {
-                // This unique pointer is only accessed while the document is
-                // mutably borrowed, excluding simultaneous litehtml callbacks.
-                self.container.as_mut().resize(width, height);
+            inner.with_container_mut(|container| {
+                let container = &mut *(std::ptr::from_mut(container) as *mut Container);
+                #[cfg(any(feature = "http", feature = "https"))]
+                let container = &mut container.pixbuf;
+                container.resize(width, height);
             })
         };
         let _ = inner.render(width as f32);
@@ -76,8 +120,14 @@ impl Document {
             }),
         );
         // SAFETY: pixels() only reads the container and cannot re-enter litehtml.
-        let rgba =
-            unsafe { inner.with_container_mut(|_| self.container.as_ref().pixels().to_vec()) };
+        let rgba = unsafe {
+            inner.with_container_mut(|container| {
+                let container = &*(std::ptr::from_mut(container) as *mut Container);
+                #[cfg(any(feature = "http", feature = "https"))]
+                let container = &container.pixbuf;
+                container.pixels().to_vec()
+            })
+        };
         let mut bgra = rgba;
         for pixel in bgra.chunks_exact_mut(4) {
             pixel.swap(0, 2);

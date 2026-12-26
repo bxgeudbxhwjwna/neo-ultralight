@@ -28,6 +28,8 @@ pub mod javascript_class;
 pub mod javascript_java;
 #[cfg(feature = "javascript")]
 pub mod javascript_object;
+#[cfg(any(feature = "http", feature = "https"))]
+mod network;
 pub mod platform;
 pub mod renderer;
 pub mod string;

@@ -12,8 +12,10 @@ crate-type = ["cdylib", "rlib", "staticlib"]
 
 [features]
 default = ["html", "javascript"]
-html = ["dep:litehtml", "dep:tiny-skia"]
+html = ["dep:litehtml", "dep:litehtml-sys", "dep:tiny-skia"]
 javascript = ["dep:rquickjs"]
+http = ["dep:ureq", "dep:url", "litehtml-sys?/page-scripts"]
+https = ["dep:ureq", "dep:url", "ureq/rustls", "litehtml-sys?/page-scripts"]
 dx12 = ["dep:wgpu", "dep:pollster", "gpu_native"]
 # Deprecated compatibility alias; new builds should enable `dx12` explicitly.
 gpu = ["dx12"]
@@ -25,7 +27,10 @@ windows-bindgen = ["rquickjs/bindgen"]
 
 [dependencies]
 litehtml = { version = "0.2.8", features = ["pixbuf"], optional = true }
+litehtml-sys = { version = "0.2.7", optional = true }
 tiny-skia = { version = "0.12", optional = true }
+ureq = { version = "3.3", optional = true, default-features = false }
+url = { version = "2", optional = true }
 rquickjs = { version = "0.15.0", features = ["classes", "macro"], optional = true }
 wgpu = { version = "=24.0.5", optional = true, default-features = false, features = ["dx12", "wgsl"] }
 pollster = { version = "1.0", optional = true }
