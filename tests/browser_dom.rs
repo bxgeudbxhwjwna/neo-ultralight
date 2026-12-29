@@ -18,7 +18,7 @@ unsafe extern "C" fn destroy_view_from_console(
     _: u32,
     _: ULString,
 ) {
-    assert_eq!(data.cast::<neo_ultralight::types::ULView__>(), view);
+    assert_eq!(data.cast::<std::ffi::c_void>(), view.cast());
     DESTRUCTIONS.fetch_add(1, Ordering::SeqCst);
     unsafe { view::ulDestroyView(view) };
 }

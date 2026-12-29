@@ -67,6 +67,12 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
+      - name: Install NASM for aws-lc-sys
+        shell: pwsh
+        run: |
+          choco install nasm --yes --no-progress
+          nasm -v
+
       - name: Get Rust version
         id: rust-version
         shell: bash
