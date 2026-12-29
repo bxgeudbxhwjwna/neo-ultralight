@@ -256,9 +256,9 @@ fn event_and_timer_callbacks_defer_view_destruction() {
         let renderer = fixture.renderer;
         let config = fixture.config;
         let script = if from_timer {
-            "setTimeout(() => { console.log('destroy'); console.log('still alive'); }, 0)"
+            "setTimeout(() => { console.log('destroy'); console.log('still alive'); }, 0); ''"
         } else {
-            "console.log('destroy'); console.log('still alive')"
+            "console.log('destroy'); console.log('still alive'); ''"
         };
         assert_eq!(fixture.evaluate(script), "");
         unsafe {

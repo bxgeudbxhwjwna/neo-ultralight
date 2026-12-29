@@ -1686,6 +1686,10 @@ void lh_element_get_computed_style(lh_element_t* el, const char* property,
                 return;
             }
         }
+        if (wanted == "background_color") {
+            auto color = litehtml::string("#") + elem->css().get_bg().m_color.to_string();
+            cb(ctx, color.c_str());
+        }
         if (wanted == "color") cb(ctx, elem->css().get_color().to_string().c_str());
         if (wanted == "cursor") cb(ctx, elem->css().get_cursor().c_str());
     } catch (...) {

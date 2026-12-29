@@ -279,12 +279,17 @@
   g.Node = Node;
 
   function sibling(node, offset) { if (!node.__parent) return null; const list = node.__parent.__children; return list[list.indexOf(node) + offset] || null; }
+  const blockTags = new Set(['p', 'div', 'section', 'article', 'header', 'footer', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
   function renderedText(node) {
     if (node.__kind === 3) return node.__data;
     if (node.__kind === 8) return '';
     if (node.__kind === 1 && node.__tag.toLowerCase() === 'br') return '\n';
-    let text = (node.__children || []).map(renderedText).join('');
-    if (node.__kind === 1 && ['p', 'div', 'section', 'article', 'header', 'footer', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'].includes(node.__tag.toLowerCase())) text += '\n';
+    let text = '';
+    for (const child of node.__children || []) {
+      if (text && !text.endsWith('\n') && child.__kind === 1 && blockTags.has(child.__tag.toLowerCase())) text += '\n';
+      text += renderedText(child);
+    }
+    if (node.__kind === 1 && blockTags.has(node.__tag.toLowerCase()) && text && !text.endsWith('\n')) text += '\n';
     return text;
   }
   function serialize(node) {
