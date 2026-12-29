@@ -54,15 +54,6 @@ index abf3987..b99af27 100644
  bool document::update_media_lists(const media_features& features)
  {
  	bool update_styles = false;
-@@ -1117,7 +1132,7 @@ void document::append_children_from_string(element& parent, const char* str, boo
- 	if (replace_existing)
- 	{
- 		parent.clearRecursive();
--		parent_render->children().clear();
-+		if (parent_render) parent_render->children().clear();
- 	}
- 
- 	// Let's process created elements tree
 diff --git a/src/html_tag.cpp b/src/html_tag.cpp
 index 2b494b7..5b4b5b4 100644
 --- a/src/html_tag.cpp

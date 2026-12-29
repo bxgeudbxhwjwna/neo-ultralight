@@ -6,6 +6,7 @@
 
 - `html`（默认）：litehtml 负责 HTML/CSS 布局，litehtml/tiny-skia 在 **CPU** 上生成 BGRA8 像素。
 - `javascript`（默认）：通过 rquickjs 使用 QuickJS，提供脚本执行及部分 JavaScriptCore/JNI 所需接口。
+- 同时启用 `html` 和 `javascript` 时，提供轻量 `window`/`document` DOM、节点与属性写回、样式失效、基础事件、计时器及部分浏览器宿主 API；具体范围和 LiquidBounce 接入缺口见 [`docs/LIQUIDBOUNCE_GAPS.md`](docs/LIQUIDBOUNCE_GAPS.md)。
 - `http` / `https`（独立可选，默认关闭）：通过现有 `ulViewLoadURL()` 同步加载网页；仅 `https` 引入 TLS。
 - `dx12`（可选）：wgpu 提供 Direct3D 12 BGRA8 纹理上传、回读、GPUDriver ABI 及显示路径；`include/neo_ultralight/gpu.h` 是独立 C 接口。旧 `gpu` feature 保留为 `dx12` 的兼容别名。
 - `opengl` / `vulkan`（可选）：复用游戏当前 GL context 或 Vulkan device，输出真实共享 `GLuint`/`VkImage`，用 GPU fence/timeline semaphore 交接帧。游戏直接采样 UI，画面合成无需经过 CPU；详见 [`docs/GPU_BACKENDS.md`](docs/GPU_BACKENDS.md)。

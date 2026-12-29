@@ -15,13 +15,17 @@ LiquidBounce theme (Svelte)
 - `C:\Users\Administrator\Desktop\ultralight-java-reborn`
 - 本仓库 `neo-ultralight`
 
-按"没有它游戏 UI 就直接不工作"到"影响体验"排序。
+按"没有它游戏 UI 就直接不工作"到"影响体验"排序。以下各节保留接入前的问题背景；当前实现状态以各节开头的标注为准。
 
 ## P0 — 没有就跑不起来
 
 ### 1. 浏览器 DOM 全局（致命）
 
-`src/javascript.rs` 只提供 `JSGlobalContextCreate*` + `JSEvaluateScript`，从未往 globalThis 注入任何 DOM；`src/view.rs` 创建 context 时也是裸 QuickJS。
+**当前状态：已提供轻量 DOM，不等于完整浏览器 DOM。** `src/browser.rs` 和 `src/browser_bootstrap.js` 在启用 `html + javascript` 后向 QuickJS 注入 `window`/`document`、事件、节点、计时器和宿主 API。节点、文本、属性、样式、基础选择器及 `innerHTML`/`textContent` 修改会写回 litehtml 并使 View 重绘；litehtml 持有原生节点所有权，JS 引用在导航前保持有效。`ulUpdate()` 驱动 `setTimeout`、`setInterval` 和 `requestAnimationFrame`，鼠标与键盘输入会经过 hit-test/焦点后派发 DOM 事件。
+
+当前范围包括 `EventTarget`、捕获/目标/冒泡事件、`Node`/`Element`/`HTMLElement`、`classList`、内联 `style`、`location`/`history`、媒体元素构造器、`console`、`performance.now`、`TextEncoder`/`TextDecoder`、`atob`/`btoa`、`URL`/`URLSearchParams`、`DataTransfer`/`File` 等。它只覆盖常见 UI 所需子集，不保证完整 Svelte 或任意网页兼容；标准布局相关的表单编辑、完整 `innerText` 渲染语义、完整 CSS 选择器和浏览器生命周期仍有限制。CORS 不属于这一轻量 DOM 的限制范围。
+
+接入前的问题是：`src/javascript.rs` 只提供 `JSGlobalContextCreate*` + `JSEvaluateScript`，从未往 globalThis 注入任何 DOM；`src/view.rs` 创建 context 时也是裸 QuickJS。
 
 而 Addon 的 `UltralightBrowser.kt` 在 `onWindowObjectReady` 里立即执行：
 
@@ -30,7 +34,7 @@ LiquidBounce theme (Svelte)
 - `MEDIA_ELEMENTS_SCRIPT`：`window['HTMLMediaElement' | 'HTMLAudioElement' | 'HTMLVideoElement'] = class extends HTMLElement {}`
 - `DROP_SCRIPT`（`filesDropped`）：`atob`、`Uint8Array`、`new File([bytes], name, …)`、`DataTransfer.items.add`、`DragEvent`、`document.documentElement`
 
-当前全部缺失（仓库内 grep 均为 0）：
+接入前全部缺失（仓库内 grep 均为 0）：
 
 ```text
 window / document / console / location / history / navigator / screen
@@ -81,9 +85,11 @@ neo-ultralight 当前路径是 CPU litehtml → BGRA → `gpu.rs` 上传单张�
 
 ### 4. 输入事件是空操作（致命）
 
-`src/view.rs` 中 `ulViewFireKeyEvent / ulViewFireMouseEvent / ulViewFireScrollEvent` 只更新 `mouse_x/y/down`、`scroll_x/y`，**不派发到 DOM，不触发 JS listener**。
+**当前状态：鼠标和键盘的基础事件已接入。** 鼠标事件使用 litehtml hit-test 定位元素，并派发 `mousedown`/`mouseup`/`mousemove`/`click`；键盘事件派发到当前焦点元素，支持捕获、目标、冒泡和取消。`ulViewFireScrollEvent` 仍只更新滚动位置，没有 DOM `wheel` 事件，焦点模型与 IME 也仍是简化实现。
 
-后果：ClickGUI 点击、键盘输入、滚轮都无效，Svelte 模块的 `onclick`、右键 `contextmenu` 全部失效。
+接入前 `src/view.rs` 中 `ulViewFireKeyEvent / ulViewFireMouseEvent / ulViewFireScrollEvent` 只更新 `mouse_x/y/down`、`scroll_x/y`，**不派发到 DOM，不触发 JS listener**。
+
+接入前的后果：ClickGUI 点击、键盘输入、滚轮都无效，Svelte 模块的 `onclick`、右键 `contextmenu` 全部失效。
 
 ### 5. 关闭路径
 
@@ -160,4 +166,4 @@ README 标注未实现。Svelte 编译产物有时是 ESM（`<script type="modul
 
 ## 一句话总结
 
-neo-ultralight 目前是"能解析 HTML + 跑独立 JS 表达式"的原型；要驱动 LiquidBounce 的 Svelte theme，**还缺完整的 DOM 桥、事件派发、异步网络栈（含 fetch/WebSocket）、Web 存储，以及与 Ultralight 2.0 GPUDriver command-list 协议兼容的渲染后端**。仅补 WebSocket 或某几个 JS 全局函数远远不够——DOM 桥和事件系统才是主体工作量。
+neo-ultralight 现已具备轻量 DOM 桥、节点写回和基础鼠标/键盘事件派发；要驱动 LiquidBounce 的完整 Svelte theme，**仍需实际主题兼容性验证，以及异步网络栈（含 fetch/WebSocket）、Web 存储和与 Ultralight 2.0 GPUDriver command-list 协议兼容的渲染后端**。不要把 DOM 子集支持等同于完整浏览器兼容。
