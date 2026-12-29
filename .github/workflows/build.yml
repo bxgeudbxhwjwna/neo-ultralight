@@ -71,6 +71,8 @@ jobs:
         shell: pwsh
         run: |
           choco install nasm --yes --no-progress
+          $env:PATH = "$env:ChocolateyInstall\bin;$env:PATH"
+          "$env:ChocolateyInstall\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
           nasm -v
 
       - name: Get Rust version

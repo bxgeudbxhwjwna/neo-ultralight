@@ -275,7 +275,8 @@ fn event_and_timer_callbacks_defer_view_destruction() {
             fixture.evaluate("console.log('destroy'); console.log('still alive')");
         }
         assert_eq!(DESTRUCTIONS.swap(0, Ordering::SeqCst), 1);
-        reset_console(fixture.view);
+        // SAFETY: the View remains allocated after deferred destruction.
+        unsafe { reset_console(fixture.view) };
         std::mem::forget(fixture);
         unsafe {
             view::ulDestroyRenderer(renderer);
