@@ -1,0 +1,88 @@
+Expose lightweight DOM mutation and style refresh operations for neo-ultralight.
+Not on upstream master.
+
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index e01f5b4..6d71803 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -100,6 +100,7 @@ namespace litehtml
+ 		void							add_fixed_box(const position& pos);
+ 		void							add_media_list(media_query_list_list::ptr list);
+ 		bool							media_changed();
++		void							refresh_styles();
+ 		bool							lang_changed();
+ 		bool							match_lang(const string& lang);
+ 		void							add_tabular(const std::shared_ptr<render_item>& el);
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index 7f3938f..a85161d 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -46,6 +46,8 @@ namespace litehtml
+ 		void				set_data(const char* data) override;
+ 		const vector<string_id>& classes() const { return m_classes; }
+ 		const string_vector& str_classes() const { return m_str_classes; }
++		const string_map& get_attrs() const { return m_attrs; }
++		void remove_attr(const litehtml::string& name);
+ 
+ 		void				set_attr(const char* name, const char* val) override;
+ 		const char*			get_attr(const char* name, const char* def = nullptr) const override;
+diff --git a/src/document.cpp b/src/document.cpp
+index abf3987..b99af27 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -877,7 +877,22 @@ bool document::lang_changed()
+ 	return false;
+ }
+ 
+-// Apply media features (determine which selectors are active).
++// Recompute CSS and rebuild render items after DOM mutations.
++void document::refresh_styles()
++{
++	container()->get_media_features(m_media);
++	update_media_lists(m_media);
++	if (!m_root) return;
++	select_budget budget(select_budget::sheet_units);
++	m_root->refresh_styles();
++	m_root->compute_styles();
++	m_root->clear_renders();
++	m_tabular_elements.clear();
++	m_root_render = m_root->create_render_item(nullptr);
++	fix_tables_layout();
++	if (m_root_render) m_root_render = m_root_render->init();
++}
++
+ bool document::update_media_lists(const media_features& features)
+ {
+ 	bool update_styles = false;
+@@ -1117,7 +1132,7 @@ void document::append_children_from_string(element& parent, const char* str, boo
+ 	if (replace_existing)
+ 	{
+ 		parent.clearRecursive();
+-		parent_render->children().clear();
++		if (parent_render) parent_render->children().clear();
+ 	}
+ 
+ 	// Let's process created elements tree
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 2b494b7..5b4b5b4 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -114,6 +114,18 @@ void html_tag::set_attr( const char* _name, const char* _val )
+ 	}
+ }
+ 
++void html_tag::remove_attr(const litehtml::string& _name)
++{
++	string name = lowcase(_name);
++	m_attrs.erase(name);
++	if (name == "class") {
++		m_str_classes.clear();
++		m_classes.clear();
++	} else if (name == "id") {
++		m_id = empty_id;
++	}
++}
++
+ const char* html_tag::get_attr( const char* name, const char* def ) const
+ {
+ 	auto attr = m_attrs.find(name);

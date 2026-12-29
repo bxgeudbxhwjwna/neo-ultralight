@@ -55,6 +55,7 @@ pub(crate) struct Browser {
     document: *mut sys::lh_document_t,
     root: u32,
     next_id: u32,
+    next_timer_id: u32,
     nodes: HashMap<u32, Node>,
     pointers: HashMap<usize, u32>,
     timers: HashMap<u32, Timer>,
@@ -76,6 +77,7 @@ impl Browser {
             document: ptr::null_mut(),
             root: 0,
             next_id: 1,
+            next_timer_id: 1,
             nodes: HashMap::new(),
             pointers: HashMap::new(),
             timers: HashMap::new(),
@@ -618,13 +620,15 @@ fn install_native(ctx: &Ctx<'_>, shared: &Shared) -> Result<()> {
         Ok(vec![browser.width, browser.height, browser.scroll_x, browser.scroll_y].into_js(&ctx)?)
     });
     native!(ctx, &weak, "schedule", |ctx, shared, args| {
-        let ms = args.0.get(0).and_then(Value::as_number).unwrap_or(0.0).max(0.0);
+        let ms = args.0.get(0).and_then(Value::as_number).unwrap_or(0.0);
+        let ms = if ms.is_finite() { ms.clamp(0.0, 2_147_483_647.0) } else { 0.0 };
         let repeat = args.0.get(1).and_then(Value::as_bool).unwrap_or(false);
         let mut browser = shared.borrow_mut();
-        let id = browser.next_id;
-        browser.next_id = browser.next_id.wrapping_add(1).max(2);
-        let interval = repeat.then(|| Duration::from_secs_f64(ms / 1000.0));
-        browser.timers.insert(id, Timer { due: Instant::now() + Duration::from_secs_f64(ms / 1000.0), interval });
+        let id = browser.next_timer_id;
+        browser.next_timer_id = browser.next_timer_id.wrapping_add(1).max(1);
+        let delay = Duration::from_secs_f64(ms / 1000.0);
+        let interval = repeat.then_some(delay);
+        browser.timers.insert(id, Timer { due: Instant::now() + delay, interval });
         Ok(id.into_js(&ctx)?)
     });
     native!(ctx, &weak, "cancel", |ctx, shared, args| {
@@ -635,10 +639,11 @@ fn install_native(ctx: &Ctx<'_>, shared: &Shared) -> Result<()> {
         let elapsed = shared.borrow().started.elapsed();
         Ok(elapsed.as_secs_f64().mul_add(1000.0, 0.0).into_js(&ctx)?)
     });
-    native!(ctx, &weak, "log", |ctx, _shared, args| {
+    native!(ctx, &weak, "log", |ctx, shared, args| {
         let level = id_arg(&args, 0) as i32;
         let message = arg_string(&ctx, &args, 1)?;
-        crate::platform::log(level, &message);
+        let view = shared.borrow().view;
+        crate::view::browser_log(view, level, &message);
         Ok(Value::new_undefined(ctx))
     });
     native!(ctx, &weak, "encode", |ctx, _shared, args| {

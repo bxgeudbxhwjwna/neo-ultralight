@@ -2,10 +2,28 @@
 
 use std::ffi::CStr;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use neo_ultralight::events::{ulCreateMouseEvent, ulDestroyMouseEvent};
 use neo_ultralight::types::{ULString, ULView};
 use neo_ultralight::{bitmap, config, string, view};
+
+unsafe extern "C" fn destroy_view_from_console(
+    data: *mut std::ffi::c_void,
+    view: ULView,
+    _: i32,
+    _: i32,
+    _: ULString,
+    _: u32,
+    _: u32,
+    _: ULString,
+) {
+    assert_eq!(data.cast::<neo_ultralight::types::ULView__>(), view);
+    DESTRUCTIONS.fetch_add(1, Ordering::SeqCst);
+    unsafe { view::ulDestroyView(view) };
+}
+
+static DESTRUCTIONS: AtomicUsize = AtomicUsize::new(0);
 
 struct Fixture {
     renderer: neo_ultralight::types::ULRenderer,
@@ -90,6 +108,10 @@ fn browser_globals_nodes_events_and_timers_work() {
         window.clicks = 0;
         setTimeout(() => window.clicks++, 0);
         setInterval(() => window.intervalCount = (window.intervalCount || 0) + 1, 0);
+        setTimeout(() => window.nonFiniteTimers = 2, Infinity);
+        setTimeout(() => window.nonFiniteTimers++, NaN);
+        const afterTimer = document.createElement('i');
+        afterTimer.textContent = 'timer-node';
         [
             window === globalThis,
             document.documentElement.tagName,
@@ -121,7 +143,8 @@ fn browser_globals_nodes_events_and_timers_work() {
 
     // SAFETY: renderer and view are live; zero-delay timers are pumped by update.
     unsafe { view::ulUpdate(fixture.renderer) };
-    assert_eq!(fixture.evaluate("window.clicks + ':' + window.intervalCount"), "1:1");
+    assert_eq!(fixture.evaluate("window.clicks + ':' + window.intervalCount + ':' + window.nonFiniteTimers"), "1:1:3");
+    assert_eq!(fixture.evaluate("afterTimer.textContent"), "timer-node");
     // Interval callbacks survive their first dispatch.
     unsafe { view::ulUpdate(fixture.renderer) };
     assert_eq!(fixture.evaluate("window.intervalCount"), "2");
@@ -186,4 +209,77 @@ fn mutations_refresh_styles_and_retain_detached_nodes() {
     let after = unsafe { std::slice::from_raw_parts(pixels, size) }.to_vec();
     unsafe { bitmap::ulBitmapUnlockPixels(bitmap) };
     assert_ne!(before, after, "DOM writes must change the rendered bitmap");
+}
+
+#[test]
+fn hidden_mutation_text_and_event_boundaries_work() {
+    let fixture = Fixture::new();
+    let html = r#"<html><body><div id="hidden" style="display:none"><b>old</b></div>
+        <div id="text">A<br>B<p>C</p></div></body></html>"#;
+    let html = unsafe { string::ulCreateStringUTF8(html.as_ptr().cast(), html.len()) };
+    unsafe {
+        view::ulViewLoadHTML(fixture.view, html);
+        string::ulDestroyString(html);
+        view::ulRender(fixture.renderer);
+    }
+    let result = fixture.evaluate(r#"
+        document.getElementById('hidden').textContent = 'safe';
+        const text = document.getElementById('text');
+        const before = text.innerText;
+        text.innerText = 'first\r\nsecond';
+        const after = text.innerText;
+        const event = new Event('test', { bubbles: true });
+        window.eventOrder = [];
+        text.addEventListener('test', () => { window.eventOrder.push('capture'); event.stopPropagation(); }, true);
+        text.addEventListener('test', () => window.eventOrder.push('target'));
+        text.dispatchEvent(event);
+        [before, after, window.eventOrder.join(','), document.getElementById('hidden').textContent].join('|')
+    "#);
+    assert_eq!(result, "A\nB\nC|first\nsecond|capture,target|safe");
+}
+
+#[test]
+fn event_and_timer_callbacks_defer_view_destruction() {
+    unsafe extern "C" fn reset_console(view: ULView) {
+        unsafe {
+            view::ulViewSetAddConsoleMessageCallback(
+                view,
+                None,
+                ptr::null_mut(),
+                None,
+            );
+        }
+    }
+    for from_timer in [false, true] {
+        let fixture = Fixture::new();
+        let view_handle = fixture.view;
+        let renderer = fixture.renderer;
+        let config = fixture.config;
+        let script = if from_timer {
+            "setTimeout(() => { console.log('destroy'); console.log('still alive'); }, 0)"
+        } else {
+            "console.log('destroy'); console.log('still alive')"
+        };
+        assert_eq!(fixture.evaluate(script), "");
+        unsafe {
+            view::ulViewSetAddConsoleMessageCallback(
+                fixture.view,
+                Some(destroy_view_from_console),
+                view_handle.cast(),
+                None,
+            );
+        }
+        if from_timer {
+            unsafe { view::ulUpdate(renderer) };
+        } else {
+            fixture.evaluate("console.log('destroy'); console.log('still alive')");
+        }
+        assert_eq!(DESTRUCTIONS.swap(0, Ordering::SeqCst), 1);
+        reset_console(fixture.view);
+        std::mem::forget(fixture);
+        unsafe {
+            view::ulDestroyRenderer(renderer);
+            config::ulDestroyViewConfig(config);
+        }
+    }
 }

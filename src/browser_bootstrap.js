@@ -94,7 +94,8 @@
       path.push(g);
     } else if (target !== g) path.push(g);
     for (let i = path.length - 1; i >= 0 && !event._stopped; i--) { event.eventPhase = 1; invoke(path[i], event, true); }
-    if (!event._stopped) { event.eventPhase = 2; invoke(target, event, true); invoke(target, event, false); }
+    if (!event._stopped) { event.eventPhase = 2; invoke(target, event, true); }
+    if (!event._immediate) { event.eventPhase = 2; invoke(target, event, false); }
     if (event.bubbles) {
       for (const node of path) {
         if (event._stopped) break;
@@ -212,7 +213,16 @@
       const child = value === '' ? [] : [document.createTextNode(value)];
       setChildren(this, child, true);
     }
-    get innerText() { return this.textContent; } set innerText(value) { this.textContent = value; }
+    get innerText() { return renderedText(this).replace(/\r\n?/g, '\n').replace(/\n+$/, ''); }
+    set innerText(value) {
+      const lines = String(value).replace(/\r\n?/g, '\n').split('\n');
+      const children = [];
+      lines.forEach((line, index) => {
+        if (index) children.push(document.createElement('br'));
+        if (line) children.push(document.createTextNode(line));
+      });
+      setChildren(this, children, true);
+    }
     get id() { return this.getAttribute('id') || ''; } set id(value) { this.setAttribute('id', value); }
     get className() { return this.getAttribute('class') || ''; } set className(value) { this.setAttribute('class', value); }
     get classList() { return this.__classList || (this.__classList = new DOMTokenList(this)); }
@@ -269,6 +279,14 @@
   g.Node = Node;
 
   function sibling(node, offset) { if (!node.__parent) return null; const list = node.__parent.__children; return list[list.indexOf(node) + offset] || null; }
+  function renderedText(node) {
+    if (node.__kind === 3) return node.__data;
+    if (node.__kind === 8) return '';
+    if (node.__kind === 1 && node.__tag.toLowerCase() === 'br') return '\n';
+    let text = (node.__children || []).map(renderedText).join('');
+    if (node.__kind === 1 && ['p', 'div', 'section', 'article', 'header', 'footer', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'].includes(node.__tag.toLowerCase())) text += '\n';
+    return text;
+  }
   function serialize(node) {
     if (node.__kind === 3) return escape(node.__data);
     if (node.__kind === 8) return '<!--' + node.__data + '-->';

@@ -821,7 +821,10 @@ fn browser_context(this: ULView) -> Option<crate::browser::Shared> {
 
 #[cfg(all(feature = "html", feature = "javascript"))]
 fn apply_browser_actions(this: ULView) {
-    let Some(browser) = (unsafe { this.as_ref() }).and_then(|view| view.browser.clone()) else { return; };
+    let Some(view) = (unsafe { this.as_ref() }) else { return; };
+    if view.destroy_pending { return; }
+    let generation = view.navigation_generation;
+    let Some(browser) = view.browser.clone() else { return; };
     let actions = browser.borrow_mut().take_actions();
     if actions.dirty {
         if let Some(view) = unsafe { this.as_mut() } { view.needs_paint = true; }
@@ -829,9 +832,11 @@ fn apply_browser_actions(this: ULView) {
     if let Some(title) = actions.title {
         View::set_title(this, title);
     }
+    if !navigation_current(this, generation) { return; }
     if let Some(url) = actions.url {
         View::set_url(this, url);
     }
+    if !navigation_current(this, generation) { return; }
     if let Some(offset) = actions.history {
         if offset != 0 { View::navigate_history(this, offset); }
     } else if let Some(url) = actions.navigate {
@@ -839,6 +844,26 @@ fn apply_browser_actions(this: ULView) {
         unsafe { ulViewLoadURL(this, url) };
         unsafe { crate::string::ulDestroyString(url) };
     }
+}
+
+#[cfg(all(feature = "html", feature = "javascript"))]
+pub(crate) fn browser_log(this: ULView, level: i32, message: &str) {
+    if unsafe { this.as_ref() }.is_none_or(|view| view.console.function.is_null()) {
+        crate::platform::log(level, message);
+        return;
+    }
+    invoke_callback(this, |view| &view.console, |call| {
+        let message = owned_string(message);
+        let source = owned_string("");
+        let callback: ConsoleCallback = unsafe { std::mem::transmute(call.function) };
+        // SAFETY: registration guarantees the callback ABI. Both strings stay
+        // live for the callback and are released after its borrowed use ends.
+        unsafe {
+            callback(call.user_data, this, 3, 0, message, 0, 0, source);
+            crate::string::ulDestroyString(message);
+            crate::string::ulDestroyString(source);
+        }
+    });
 }
 
 #[cfg(all(feature = "html", feature = "javascript"))]
@@ -1055,13 +1080,18 @@ pub unsafe extern "C" fn ulUpdate(renderer: ULRenderer) {
         let views = renderer_ref.views.clone();
         for view in views {
             if unsafe { view.as_ref() }.is_none_or(|view| view.destroy_pending) { continue; }
+            unsafe { (*view).operation_depth += 1 };
+            let generation = unsafe { (*view).navigation_generation };
             if let Some(browser) = browser_context(view) {
                 let context = unsafe { (*view).js_context };
                 if let Some(global) = (unsafe { crate::javascript::context_ref(context) }) {
                     let _ = global.context.with(|ctx| crate::browser::Browser::run_timers(&ctx, &browser));
                 }
-                apply_browser_actions(view);
+                if navigation_current(view, generation) {
+                    apply_browser_actions(view);
+                }
             }
+            finish_view_operation(view);
             if unsafe { renderer.as_ref() }.is_none_or(|renderer| renderer.destroy_pending) { break; }
         }
     }
@@ -1966,8 +1996,15 @@ pub unsafe extern "C" fn ulViewUnfocus(view: ULView) {
 /// `view` and `key_event` must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ulViewFireKeyEvent(view: ULView, key_event: ULKeyEvent) {
-    if let (Some(view), Some(event)) = (unsafe { view.as_mut() }, unsafe { key_event.as_ref() }) {
-        handle_key(view, event);
+    if let (Some(view_ref), Some(event)) = (unsafe { view.as_mut() }, unsafe { key_event.as_ref() }) {
+        view_ref.operation_depth += 1;
+        let generation = view_ref.navigation_generation;
+        handle_key(view_ref, event);
+        if navigation_current(view, generation) {
+            #[cfg(all(feature = "html", feature = "javascript"))]
+            apply_browser_actions(view);
+        }
+        finish_view_operation(view);
     }
 }
 
@@ -1991,7 +2028,6 @@ fn handle_key(view: &mut View, event: &KeyEvent) {
                 crate::browser::Browser::event(&ctx, &browser, target, name, properties)
             });
         }
-        apply_browser_actions(this);
     }
     #[cfg(not(all(feature = "html", feature = "javascript")))]
     let _ = event;
@@ -2006,25 +2042,26 @@ fn key_name(code: i32) -> &'static str {
 /// `view` and `mouse_event` must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ulViewFireMouseEvent(view: ULView, mouse_event: ULMouseEvent) {
-    if let (Some(view), Some(event)) = (unsafe { view.as_mut() }, unsafe { mouse_event.as_ref() }) {
-        view.mouse_x = event.x;
-        view.mouse_y = event.y;
-        match event.event_type {
-            1 => view.mouse_down = true,
-            2 => view.mouse_down = false,
+    if let (Some(view_ref), Some(event)) = (unsafe { view.as_mut() }, unsafe { mouse_event.as_ref() }) {
+        view_ref.operation_depth += 1;
+        let generation = view_ref.navigation_generation;
+        let event_type = event.event_type;
+        let x = event.x;
+        let y = event.y;
+        let button = event.button;
+        view_ref.mouse_x = x;
+        view_ref.mouse_y = y;
+        match event_type {
+            1 => view_ref.mouse_down = true,
+            2 => view_ref.mouse_down = false,
             _ => {}
         }
-        view.needs_paint = true;
+        view_ref.needs_paint = true;
         #[cfg(all(feature = "html", feature = "javascript"))]
         {
-            let this = view as *mut View;
-            let event_type = event.event_type;
-            let x = event.x;
-            let y = event.y;
-            let button = event.button;
             let down = event_type == 1;
-            if let Some(browser) = browser_context(this) {
-                let context = unsafe { (*this).js_context };
+            if let Some(browser) = browser_context(view) {
+                let context = view_ref.js_context;
                 if let Some(global) = (unsafe { crate::javascript::context_ref(context) }) {
                     let _ = global.context.with(|ctx| {
                         let target = browser.borrow_mut().hit_test(&ctx, x, y)?;
@@ -2035,16 +2072,21 @@ pub unsafe extern "C" fn ulViewFireMouseEvent(view: ULView, mouse_event: ULMouse
                         properties.set("buttons", i32::from(down))?;
                         let name = match event_type { 1 => "mousedown", 2 => "mouseup", _ => "mousemove" };
                         crate::browser::Browser::event(&ctx, &browser, target, name, properties.clone())?;
-                        if down { ctx.globals().get::<_, rquickjs::Function>("__neo_focus_target")?.call::<_, ()>((target,))?; }
-                        if event_type == 2 {
+                        if down && navigation_current(view, generation) {
+                            ctx.globals().get::<_, rquickjs::Function>("__neo_focus_target")?.call::<_, ()>((target,))?;
+                        }
+                        if event_type == 2 && navigation_current(view, generation) {
                             crate::browser::Browser::event(&ctx, &browser, target, "click", properties)?;
                         }
                         Ok::<(), rquickjs::Error>(())
                     });
                 }
             }
-            apply_browser_actions(this);
+            if navigation_current(view, generation) {
+                apply_browser_actions(view);
+            }
         }
+        finish_view_operation(view);
     }
 }
 

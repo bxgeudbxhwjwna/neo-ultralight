@@ -56,15 +56,6 @@ index bc3e2bb..498d2ed 100644
  
  	public:
  		explicit html_tag(const shared_ptr<document>& doc);
-diff --git a/include/litehtml/document.h b/include/litehtml/document.h
-index e0ad385..ddbe77e 100644
---- a/include/litehtml/document.h
-+++ b/include/litehtml/document.h
-@@ -86,6 +86,7 @@ namespace litehtml
- 		pixel_t							content_height() const;
- 		void							add_stylesheet(const char* str, const char* baseurl, const char* media);
-+		void							restyle();
- 		bool							on_mouse_over(pixel_t x, pixel_t y, pixel_t client_x, pixel_t client_y, position::vector& redraw_boxes);
 diff --git a/src/document.cpp b/src/document.cpp
 index 5546259..764f9ab 100644
 --- a/src/document.cpp
