@@ -365,6 +365,23 @@ float lh_element_get_font_size(lh_element_t* el);
 /* Get the element's absolute pixel bounding box after layout. */
 void lh_element_get_placement(lh_element_t* el, lh_position_t* pos);
 
+/* DOM access used by the JavaScript bridge. Strings are borrowed callback arguments. */
+void lh_element_get_tag_name(lh_element_t* el,
+                             void (*cb)(void* ctx, const char* text),
+                             void* ctx);
+void lh_element_get_attribute(lh_element_t* el, const char* name,
+                              void (*cb)(void* ctx, const char* text), void* ctx);
+int lh_element_set_attribute(lh_element_t* el, const char* name, const char* value);
+int lh_element_remove_attribute(lh_element_t* el, const char* name);
+void lh_element_get_attributes(lh_element_t* el,
+                               void (*cb)(void* ctx, const char* name, const char* value),
+                               void* ctx);
+void lh_element_select_all(lh_element_t* el, const char* selector,
+                           void (*cb)(void* ctx, lh_element_t* element), void* ctx);
+void lh_element_get_computed_style(lh_element_t* el, const char* property,
+                                   void (*cb)(void* ctx, const char* text), void* ctx);
+int lh_document_refresh_styles(lh_document_t* doc);
+
 /* Get the element's recursive text content via callback. */
 void lh_element_get_text(lh_element_t* el,
                          void (*cb)(void* ctx, const char* text),

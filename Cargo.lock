@@ -939,8 +939,6 @@ checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 [[package]]
 name = "litehtml"
 version = "0.2.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f39b3581d11454c70075ab7a5f6b8a8669c300be66d39a7f54c2baeffa9a5cf"
 dependencies = [
  "cosmic-text",
  "image",

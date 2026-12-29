@@ -877,7 +877,21 @@ bool document::lang_changed()
 	return false;
 }
 
-// Apply media features (determine which selectors are active).
+// Recompute CSS and rebuild render items after DOM mutations.
+void document::refresh_styles()
+{
+	container()->get_media_features(m_media);
+	update_media_lists(m_media);
+	if (!m_root) return;
+	m_root->refresh_styles();
+	m_root->compute_styles();
+	m_root->clear_renders();
+	m_tabular_elements.clear();
+	m_root_render = m_root->create_render_item(nullptr);
+	fix_tables_layout();
+	if (m_root_render) m_root_render = m_root_render->init();
+}
+
 bool document::update_media_lists(const media_features& features)
 {
 	bool update_styles = false;

@@ -1597,6 +1597,115 @@ void lh_element_get_placement(lh_element_t* el, lh_position_t* pos)
     }
 }
 
+void lh_element_get_tag_name(lh_element_t* el,
+                             void (*cb)(void* ctx, const char* text),
+                             void* ctx)
+{
+    try {
+        if (!el || !cb) return;
+        auto* elem = reinterpret_cast<litehtml::element*>(el);
+        cb(ctx, elem->get_tagName());
+    } catch (...) {
+    }
+}
+
+void lh_element_get_attribute(lh_element_t* el, const char* name,
+                              void (*cb)(void* ctx, const char* text), void* ctx)
+{
+    try {
+        if (!el || !name || !cb) return;
+        auto* elem = reinterpret_cast<litehtml::element*>(el);
+        if (const char* value = elem->get_attr(name)) cb(ctx, value);
+    } catch (...) {
+    }
+}
+
+int lh_element_set_attribute(lh_element_t* el, const char* name, const char* value)
+{
+    try {
+        if (!el || !name || !value) return 0;
+        reinterpret_cast<litehtml::element*>(el)->set_attr(name, value);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int lh_element_remove_attribute(lh_element_t* el, const char* name)
+{
+    try {
+        if (!el || !name) return 0;
+        auto* tag = dynamic_cast<litehtml::html_tag*>(reinterpret_cast<litehtml::element*>(el));
+        if (!tag) return 0;
+        auto attrs = tag->get_attrs();
+        if (attrs.find(name) == attrs.end()) return 0;
+        tag->remove_attr(name);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+void lh_element_get_attributes(lh_element_t* el,
+                               void (*cb)(void* ctx, const char* name, const char* value),
+                               void* ctx)
+{
+    try {
+        if (!el || !cb) return;
+        auto* tag = dynamic_cast<litehtml::html_tag*>(reinterpret_cast<litehtml::element*>(el));
+        if (!tag) return;
+        for (const auto& attr : tag->get_attrs()) cb(ctx, attr.first.c_str(), attr.second.c_str());
+    } catch (...) {
+    }
+}
+
+void lh_element_select_all(lh_element_t* el, const char* selector,
+                           void (*cb)(void* ctx, lh_element_t* element), void* ctx)
+{
+    try {
+        if (!el || !selector || !cb) return;
+        auto* elem = reinterpret_cast<litehtml::element*>(el);
+        for (const auto& found : elem->select_all(selector))
+            cb(ctx, reinterpret_cast<lh_element_t*>(found.get()));
+    } catch (...) {
+    }
+}
+
+void lh_element_get_computed_style(lh_element_t* el, const char* property,
+                                   void (*cb)(void* ctx, const char* text), void* ctx)
+{
+    try {
+        if (!el || !property || !cb) return;
+        auto* elem = reinterpret_cast<litehtml::element*>(el);
+        auto wanted = litehtml::string(property);
+        std::replace(wanted.begin(), wanted.end(), '-', '_');
+        auto& css = const_cast<litehtml::css_properties&>(elem->css());
+        for (const auto& [name, value] : css.dump_get_attrs()) {
+            if (name == wanted) {
+                cb(ctx, value.c_str());
+                return;
+            }
+        }
+        if (wanted == "color") cb(ctx, elem->css().get_color().to_string().c_str());
+        if (wanted == "cursor") cb(ctx, elem->css().get_cursor().c_str());
+    } catch (...) {
+    }
+}
+
+int lh_document_refresh_styles(lh_document_t* doc)
+{
+    try {
+        if (!doc) return 0;
+        auto* internal = reinterpret_cast<lh_document_internal*>(doc);
+        auto root = internal->doc->root();
+        if (!root) return 0;
+        internal->doc->refresh_styles();
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
 void lh_element_get_text(lh_element_t* el,
                          void (*cb)(void* ctx, const char* text),
                          void* ctx)

@@ -21,6 +21,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  test:
+    name: Native tests
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run native tests
+        run: cargo test --locked --all-features
+
   windows:
     name: Windows ${{ matrix.arch }}
     runs-on: windows-2022

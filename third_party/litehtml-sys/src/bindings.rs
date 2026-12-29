@@ -768,6 +768,53 @@ unsafe extern "C" {
     pub fn lh_element_get_placement(el: *mut lh_element_t, pos: *mut lh_position_t);
 }
 unsafe extern "C" {
+    pub fn lh_element_get_tag_name(
+        el: *mut lh_element_t,
+        cb: ::std::option::Option<unsafe extern "C" fn(ctx: *mut ::std::os::raw::c_void, text: *const ::std::os::raw::c_char)>,
+        ctx: *mut ::std::os::raw::c_void,
+    );
+}
+unsafe extern "C" {
+    pub fn lh_element_get_attribute(
+        el: *mut lh_element_t,
+        name: *const ::std::os::raw::c_char,
+        cb: ::std::option::Option<unsafe extern "C" fn(ctx: *mut ::std::os::raw::c_void, text: *const ::std::os::raw::c_char)>,
+        ctx: *mut ::std::os::raw::c_void,
+    );
+}
+unsafe extern "C" {
+    pub fn lh_element_set_attribute(el: *mut lh_element_t, name: *const ::std::os::raw::c_char, value: *const ::std::os::raw::c_char) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn lh_element_remove_attribute(el: *mut lh_element_t, name: *const ::std::os::raw::c_char) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn lh_element_get_attributes(
+        el: *mut lh_element_t,
+        cb: ::std::option::Option<unsafe extern "C" fn(ctx: *mut ::std::os::raw::c_void, name: *const ::std::os::raw::c_char, value: *const ::std::os::raw::c_char)>,
+        ctx: *mut ::std::os::raw::c_void,
+    );
+}
+unsafe extern "C" {
+    pub fn lh_element_select_all(
+        el: *mut lh_element_t,
+        selector: *const ::std::os::raw::c_char,
+        cb: ::std::option::Option<unsafe extern "C" fn(ctx: *mut ::std::os::raw::c_void, element: *mut lh_element_t)>,
+        ctx: *mut ::std::os::raw::c_void,
+    );
+}
+unsafe extern "C" {
+    pub fn lh_element_get_computed_style(
+        el: *mut lh_element_t,
+        property: *const ::std::os::raw::c_char,
+        cb: ::std::option::Option<unsafe extern "C" fn(ctx: *mut ::std::os::raw::c_void, text: *const ::std::os::raw::c_char)>,
+        ctx: *mut ::std::os::raw::c_void,
+    );
+}
+unsafe extern "C" {
+    pub fn lh_document_refresh_styles(doc: *mut lh_document_t) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn lh_element_get_text(
         el: *mut lh_element_t,
         cb: ::std::option::Option<

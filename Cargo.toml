@@ -26,7 +26,7 @@ vulkan = ["gpu_native", "dep:ash"]
 windows-bindgen = ["rquickjs/bindgen"]
 
 [dependencies]
-litehtml = { version = "0.2.8", features = ["pixbuf"], optional = true }
+litehtml = { path = "third_party/litehtml", features = ["pixbuf"], optional = true }
 litehtml-sys = { version = "0.2.7", optional = true }
 tiny-skia = { version = "0.12", optional = true }
 ureq = { version = "3.3", optional = true, default-features = false }

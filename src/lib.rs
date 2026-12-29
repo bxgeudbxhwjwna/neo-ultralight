@@ -5,6 +5,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod bitmap;
+#[cfg(all(feature = "html", feature = "javascript"))]
+mod browser;
 pub mod buffer;
 pub mod config;
 #[cfg(feature = "html")]

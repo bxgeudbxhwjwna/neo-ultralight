@@ -94,7 +94,7 @@ pub struct NeoJSContextGroup {
 }
 
 pub struct NeoJSGlobalContext {
-    context: Context,
+    pub(crate) context: Context,
     // Kept alive independently of the caller's group reference.
     group: Arc<NeoJSContextGroup>,
     // Stable Box allocations are exposed to C. Their QuickJS references are

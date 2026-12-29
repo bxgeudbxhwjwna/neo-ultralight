@@ -46,6 +46,8 @@ namespace litehtml
 		void				set_data(const char* data) override;
 		const vector<string_id>& classes() const { return m_classes; }
 		const string_vector& str_classes() const { return m_str_classes; }
+		const string_map& get_attrs() const { return m_attrs; }
+		void remove_attr(const litehtml::string& name);
 
 		void				set_attr(const char* name, const char* val) override;
 		const char*			get_attr(const char* name, const char* def = nullptr) const override;

@@ -86,6 +86,13 @@ impl Document {
         })
     }
 
+    /// Access the short-lived native handle while this document is alive.
+    /// The browser bridge retains individual elements separately.
+    #[cfg(feature = "javascript")]
+    pub(crate) fn with_raw<R>(&mut self, f: impl FnOnce(*mut litehtml_sys::lh_document_t) -> R) -> R {
+        f(self.inner.as_ref().expect("document missing").as_raw())
+    }
+
     /// Render at CSS-pixel resolution into premultiplied BGRA8 pixels.
     pub fn render(
         &mut self,
