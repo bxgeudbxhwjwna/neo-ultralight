@@ -4,7 +4,9 @@
 //! detached nodes and references held by a page remain valid until navigation.
 #![cfg(all(feature = "html", feature = "javascript"))]
 
-use crate::javascript::{JSGlobalContextRef, context_ref};
+use crate::javascript::{
+    JSGlobalContextRef, JSGlobalContextRelease, JSGlobalContextRetain, context_ref,
+};
 use litehtml_sys as sys;
 use rquickjs::function::{MutFn, Rest};
 use rquickjs::{Array, Ctx, Function, Object, Persistent, Result, Value};
@@ -52,6 +54,8 @@ struct Timer {
 
 pub(crate) struct Browser {
     view: crate::types::ULView,
+    // Persistent JS objects in `nodes` must not outlive their owning context.
+    context: JSGlobalContextRef,
     document: *mut sys::lh_document_t,
     root: u32,
     next_id: u32,
@@ -68,12 +72,25 @@ pub(crate) struct Browser {
     focused: Option<u32>,
 }
 
+impl Drop for Browser {
+    fn drop(&mut self) {
+        // SAFETY: the retained context remains live while all Persistent values
+        // are released. Its reference is consumed exactly once afterwards.
+        self.nodes.clear();
+        unsafe { JSGlobalContextRelease(self.context) };
+    }
+}
+
 impl Browser {
     pub(crate) fn install(ctx: JSGlobalContextRef, view: crate::types::ULView) -> Option<Shared> {
         // SAFETY: the View owns this context while it is being initialized.
-        let global = unsafe { context_ref(ctx) }?;
+        let global = unsafe { context_ref(ctx)? };
+        // Keep this context alive until this Browser and every Persistent value
+        // it owns are gone, including during reentrant View navigation.
+        unsafe { JSGlobalContextRetain(ctx) };
         let shared = Rc::new(RefCell::new(Self {
             view,
+            context: ctx,
             document: ptr::null_mut(),
             root: 0,
             next_id: 1,
