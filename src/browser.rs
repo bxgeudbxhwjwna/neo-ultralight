@@ -4,9 +4,8 @@
 //! detached nodes and references held by a page remain valid until navigation.
 #![cfg(all(feature = "html", feature = "javascript"))]
 
-use crate::javascript::{
-    JSGlobalContextRef, JSGlobalContextRelease, JSGlobalContextRetain, context_ref,
-};
+use crate::javascript::{JSGlobalContextRef, JSGlobalContextRelease, context_ref};
+use crate::javascript_java::JSGlobalContextRetain;
 use litehtml_sys as sys;
 use rquickjs::function::{MutFn, Rest};
 use rquickjs::{Array, Ctx, Function, Object, Persistent, Result, Value};
