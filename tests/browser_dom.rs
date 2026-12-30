@@ -244,7 +244,7 @@ unsafe extern "C" fn nested_evaluation_from_url(
     _: ULString,
 ) {
     let nested = unsafe { &mut *data.cast::<String>() };
-    let source = string::ulCreateStringUTF8(nested.as_ptr().cast(), nested.len());
+    let source = unsafe { string::ulCreateStringUTF8(nested.as_ptr().cast(), nested.len()) };
     let mut exception = ptr::null_mut();
     let result = unsafe { view::ulViewEvaluateScript(view, source, &mut exception) };
     assert_eq!(unsafe { copy_string(result) }, "inner");
