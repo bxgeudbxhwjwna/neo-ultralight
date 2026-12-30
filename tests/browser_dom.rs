@@ -302,6 +302,99 @@ fn url_callbacks_preserve_script_results_and_defer_destruction() {
     }
 }
 
+struct RetirementState {
+    view: ULView,
+    evaluations: usize,
+    exception: *mut ULString,
+}
+
+unsafe extern "C" fn evaluate_from_retired_callback(data: *mut std::ffi::c_void) {
+    let state = unsafe { &mut *data.cast::<RetirementState>() };
+    // The outer result and exception must not be published before this runs.
+    assert!(unsafe { *state.exception }.is_null());
+    state.evaluations += 1;
+    let source = "'inner'";
+    let source = unsafe { string::ulCreateStringUTF8(source.as_ptr().cast(), source.len()) };
+    let mut exception = ptr::null_mut();
+    let result = unsafe { view::ulViewEvaluateScript(state.view, source, &mut exception) };
+    assert_eq!(unsafe { copy_string(result) }, "inner");
+    assert_eq!(unsafe { copy_string(exception) }, "");
+    unsafe { string::ulDestroyString(source) };
+}
+
+unsafe extern "C" fn destroy_view_from_retired_callback(data: *mut std::ffi::c_void) {
+    RETIRED_DESTRUCTIONS.fetch_add(1, Ordering::SeqCst);
+    unsafe { view::ulDestroyView(data.cast()) };
+}
+
+static RETIRED_DESTRUCTIONS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn unregister_console_from_console(
+    _: *mut std::ffi::c_void,
+    view: ULView,
+    _: i32,
+    _: i32,
+    _: ULString,
+    _: u32,
+    _: u32,
+    _: ULString,
+) {
+    unsafe {
+        view::ulViewSetAddConsoleMessageCallback(view, None, ptr::null_mut(), None);
+    }
+}
+
+#[test]
+fn retired_callback_destructors_finish_before_script_results() {
+    let fixture = Fixture::new();
+    let mut exception = ptr::null_mut();
+    let mut state = RetirementState {
+        view: fixture.view,
+        evaluations: 0,
+        exception: ptr::from_mut(&mut exception),
+    };
+    unsafe {
+        view::ulViewSetAddConsoleMessageCallback(
+            fixture.view,
+            Some(unregister_console_from_console),
+            ptr::from_mut(&mut state).cast(),
+            Some(evaluate_from_retired_callback),
+        );
+    }
+    let source = "console.log('retire'); 'outer'";
+    let source = unsafe { string::ulCreateStringUTF8(source.as_ptr().cast(), source.len()) };
+    let result = unsafe { view::ulViewEvaluateScript(fixture.view, source, &mut exception) };
+    assert_eq!(unsafe { copy_string(result) }, "outer");
+    assert_eq!(unsafe { copy_string(exception) }, "");
+    assert_eq!(state.evaluations, 1);
+    unsafe { string::ulDestroyString(source) };
+    assert_eq!(fixture.evaluate("'still valid'"), "still valid");
+
+    let fixture = Fixture::new();
+    let renderer = fixture.renderer;
+    let config = fixture.config;
+    unsafe {
+        view::ulViewSetAddConsoleMessageCallback(
+            fixture.view,
+            Some(unregister_console_from_console),
+            fixture.view.cast(),
+            Some(destroy_view_from_retired_callback),
+        );
+    }
+    let source = "console.log('retire'); 'unreachable'";
+    let source = unsafe { string::ulCreateStringUTF8(source.as_ptr().cast(), source.len()) };
+    let mut exception = ptr::null_mut();
+    let result = unsafe { view::ulViewEvaluateScript(fixture.view, source, &mut exception) };
+    assert!(result.is_null() && exception.is_null());
+    assert_eq!(RETIRED_DESTRUCTIONS.swap(0, Ordering::SeqCst), 1);
+    unsafe { string::ulDestroyString(source) };
+    std::mem::forget(fixture);
+    unsafe {
+        view::ulDestroyRenderer(renderer);
+        config::ulDestroyViewConfig(config);
+    }
+}
+
 #[cfg(any(feature = "http", feature = "https"))]
 #[test]
 fn javascript_navigation_retains_the_calling_context() {

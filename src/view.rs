@@ -960,28 +960,42 @@ fn drop_view_now(this: ULView) {
     finish_renderer_operation(renderer);
 }
 
+/// Release retired callbacks before returning borrowed script results.
+/// Returns false when destruction was requested by a user-data destructor.
+fn drain_retired_callbacks(this: ULView) -> bool {
+    let can_drain = unsafe { this.as_ref() }.is_some_and(|view| {
+        view.callback_depth == 0 && !view.destroying
+    });
+    if !can_drain {
+        return true;
+    }
+    // Keep this View alive across arbitrary destructors, including ones that
+    // reenter script evaluation or register more callbacks for retirement.
+    unsafe { (*this).operation_depth += 1 };
+    loop {
+        let retired = std::mem::take(&mut unsafe { &mut *this }.retired_callbacks);
+        if retired.is_empty() {
+            break;
+        }
+        drop(retired);
+    }
+    let alive = unsafe { this.as_ref() }
+        .is_some_and(|view| !view.destroy_pending && !view.destroying);
+    if let Some(view) = unsafe { this.as_mut() } {
+        view.operation_depth = view.operation_depth.saturating_sub(1);
+    }
+    // Do not destroy here: an evaluation caller still has its own epilogue.
+    alive
+}
+
 fn finish_view_operation(this: ULView) {
     let Some(view) = (unsafe { this.as_mut() }) else {
         return;
     };
     view.operation_depth = view.operation_depth.saturating_sub(1);
-    let drain_retired = view.callback_depth == 0
-        && view.operation_depth == 0
-        && !view.destroying
-        && !view.retired_callbacks.is_empty();
-    if drain_retired {
-        // User-data destructors can destroy this View or register replacements.
-        // Keep it alive across every such call, and drain replacements as well.
-        unsafe { (*this).operation_depth += 1 };
-        loop {
-            let retired = std::mem::take(&mut unsafe { &mut *this }.retired_callbacks);
-            if retired.is_empty() {
-                break;
-            }
-            drop(retired);
-        }
-        finish_view_operation(this);
-        return;
+    let has_retired = !view.retired_callbacks.is_empty();
+    if has_retired {
+        drain_retired_callbacks(this);
     }
     let can_destroy = unsafe { this.as_ref() }.is_some_and(|view| {
         view.destroy_pending
@@ -1900,6 +1914,16 @@ pub unsafe extern "C" fn ulViewEvaluateScriptWithFrame(
         finish_view_operation(view);
         return ptr::null_mut();
     }
+    // User-data destructors may reenter evaluation or destroy this View. Drain
+    // them before publishing borrowed results, so the final operation epilogue
+    // cannot invoke host code or invalidate the returned strings.
+    if !drain_retired_callbacks(view) {
+        if !exception.is_null() {
+            unsafe { *exception = ptr::null_mut() };
+        }
+        finish_view_operation(view);
+        return ptr::null_mut();
+    }
     let (result, error) = match result {
         Ok(result) => (result, String::new()),
         Err(error) => (String::new(), error),
@@ -2092,7 +2116,7 @@ pub unsafe extern "C" fn ulViewFireMouseEvent(view: ULView, mouse_event: ULMouse
                         }
                         Ok::<(), rquickjs::Error>(())
                     });
-                }
+                });
             }
             if navigation_current(view, generation) {
                 apply_browser_actions(view);
