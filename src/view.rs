@@ -848,7 +848,10 @@ fn apply_browser_actions(this: ULView) {
 
 #[cfg(all(feature = "html", feature = "javascript"))]
 pub(crate) fn browser_log(this: ULView, level: i32, message: &str) {
-    if unsafe { this.as_ref() }.is_none_or(|view| view.console.function.is_null()) {
+    let Some(view) = (unsafe { this.as_ref() }) else { return; };
+    // Once deferred destruction is requested, no new host callbacks may run.
+    // Keep a platform diagnostic for any remaining script in this JS turn.
+    if view.destroy_pending || view.console.function.is_null() {
         crate::platform::log(level, message);
         return;
     }

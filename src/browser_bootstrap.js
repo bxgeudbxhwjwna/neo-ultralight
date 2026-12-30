@@ -453,7 +453,12 @@
   g.navigator = { userAgent: 'neo-ultralight', appName: 'Netscape', platform: 'Win32', language: 'en-US', languages: ['en-US'], onLine: true, hardwareConcurrency: 1, clipboard: { writeText() { return Promise.resolve(); }, readText() { return Promise.resolve(''); } } };
   g.screen = { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelDepth: 24 };
   g.innerWidth = 0; g.innerHeight = 0; g.devicePixelRatio = 1;
-  g.getComputedStyle = node => new Proxy({}, { get: (_, key) => key === 'getPropertyValue' ? name => N.style(node.__id, styleName(name)) : N.style(node.__id, styleName(key)) });
+  const computedStyle = (node, name) => {
+    const value = N.style(node.__id, styleName(name));
+    // Web CSSOM omits the alpha channel when a hex color is fully opaque.
+    return typeof value === 'string' && /^#[\da-f]{8}$/i.test(value) && value.slice(-2).toLowerCase() === 'ff' ? value.slice(0, 7) : value;
+  };
+  g.getComputedStyle = node => new Proxy({}, { get: (_, key) => key === 'getPropertyValue' ? name => computedStyle(node, name) : computedStyle(node, key) });
   g.requestAnimationFrame = callback => schedule(callback, 0, false, true);
   g.cancelAnimationFrame = id => cancel(id);
   g.setTimeout = (callback, delay, ...args) => schedule(callback, delay, false, false, args);
