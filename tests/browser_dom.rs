@@ -238,6 +238,128 @@ fn hidden_mutation_text_and_event_boundaries_work() {
     assert_eq!(result, "A\nB\nC|first\nsecond|capture,target|safe");
 }
 
+unsafe extern "C" fn nested_evaluation_from_url(
+    data: *mut std::ffi::c_void,
+    view: ULView,
+    _: ULString,
+) {
+    let nested = unsafe { &mut *data.cast::<String>() };
+    let source = string::ulCreateStringUTF8(nested.as_ptr().cast(), nested.len());
+    let mut exception = ptr::null_mut();
+    let result = unsafe { view::ulViewEvaluateScript(view, source, &mut exception) };
+    assert_eq!(unsafe { copy_string(result) }, "inner");
+    assert_eq!(unsafe { copy_string(exception) }, "");
+    unsafe { string::ulDestroyString(source) };
+    *nested = "unused".into();
+}
+
+unsafe extern "C" fn destroy_view_from_url(
+    data: *mut std::ffi::c_void,
+    view: ULView,
+    _: ULString,
+) {
+    assert_eq!(data.cast::<std::ffi::c_void>(), view.cast());
+    unsafe { view::ulDestroyView(view) };
+}
+
+#[test]
+fn url_callbacks_preserve_script_results_and_defer_destruction() {
+    let fixture = Fixture::new();
+    let mut nested = "'inner'".to_owned();
+    unsafe {
+        view::ulViewSetChangeURLCallback(
+            fixture.view,
+            Some(nested_evaluation_from_url),
+            ptr::from_mut(&mut nested).cast(),
+            None,
+        );
+    }
+    assert_eq!(fixture.evaluate("history.pushState(null, '', '#nested'); 'outer'"), "outer");
+    assert_eq!(fixture.evaluate("'still valid'"), "still valid");
+    unsafe { view::ulViewSetChangeURLCallback(fixture.view, None, ptr::null_mut(), None) };
+
+    let fixture = Fixture::new();
+    let renderer = fixture.renderer;
+    let config = fixture.config;
+    unsafe {
+        view::ulViewSetChangeURLCallback(
+            fixture.view,
+            Some(destroy_view_from_url),
+            fixture.view.cast(),
+            None,
+        );
+    }
+    let source = "history.replaceState(null, '', '#destroy'); 'unreachable'";
+    let source = unsafe { string::ulCreateStringUTF8(source.as_ptr().cast(), source.len()) };
+    let mut exception = ptr::null_mut();
+    let result = unsafe { view::ulViewEvaluateScript(fixture.view, source, &mut exception) };
+    assert!(result.is_null() && exception.is_null());
+    unsafe { string::ulDestroyString(source) };
+    std::mem::forget(fixture);
+    unsafe {
+        view::ulDestroyRenderer(renderer);
+        config::ulDestroyViewConfig(config);
+    }
+}
+
+#[cfg(any(feature = "http", feature = "https"))]
+#[test]
+fn javascript_navigation_retains_the_calling_context() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    for trigger in ["ready", "timer", "click"] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/next", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            let body = b"<html><head><title>Next</title></head><body>navigated</body></html>";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            stream.write_all(body).unwrap();
+        });
+        let fixture = Fixture::new();
+        let html = "<html><body><button id='go'>Go</button></body></html>";
+        let html = unsafe { string::ulCreateStringUTF8(html.as_ptr().cast(), html.len()) };
+        unsafe {
+            view::ulViewLoadHTML(fixture.view, html);
+            string::ulDestroyString(html);
+            view::ulRender(fixture.renderer);
+        }
+        let script = match trigger {
+            "ready" => format!("document.addEventListener('DOMContentLoaded', () => {{ location.href = {url:?}; }}); 'ready'"),
+            "timer" => format!("setTimeout(() => {{ location.href = {url:?}; setTimeout(() => window.oldTimer = true, 0); }}, 0); 'timer'"),
+            _ => format!("document.getElementById('go').addEventListener('click', () => {{ location.href = {url:?}; }}); 'click'"),
+        };
+        assert_eq!(fixture.evaluate(&script), trigger);
+        if trigger == "ready" {
+            // Offline navigations retain their JS context, including listeners
+            // registered on the document. Reload to fire DOMContentLoaded again.
+            unsafe { view::ulViewReload(fixture.view) };
+        }
+        match trigger {
+            "timer" => unsafe { view::ulUpdate(fixture.renderer) },
+            "click" => {
+                let rect = fixture.evaluate("JSON.stringify(document.getElementById('go').getBoundingClientRect())");
+                let x: i32 = rect.split("\"x\":").nth(1).and_then(|v| v.split(',').next()).and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0) as i32;
+                let y: i32 = rect.split("\"y\":").nth(1).and_then(|v| v.split(',').next()).and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0) as i32;
+                for kind in [1, 2] {
+                    let event = ulCreateMouseEvent(kind, x + 1, y + 1, 1);
+                    unsafe {
+                        view::ulViewFireMouseEvent(fixture.view, event);
+                        ulDestroyMouseEvent(event);
+                    }
+                }
+            }
+            _ => {}
+        }
+        assert_eq!(fixture.evaluate("document.title + '|' + location.pathname"), "Next|/next");
+        assert_eq!(fixture.evaluate("typeof window.oldTimer"), "undefined");
+        server.join().unwrap();
+    }
+}
+
 #[test]
 fn event_and_timer_callbacks_defer_view_destruction() {
     unsafe extern "C" fn reset_console(view: ULView) {

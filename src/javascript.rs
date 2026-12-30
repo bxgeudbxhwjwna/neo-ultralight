@@ -140,6 +140,21 @@ pub(crate) unsafe fn context_ref<'a>(ctx: JSContextRef) -> Option<&'a NeoJSGloba
     unsafe { ctx.as_ref() }
 }
 
+/// Run a callback with a context retained against reentrant View navigation.
+pub(crate) fn with_context<R>(
+    ctx: JSContextRef,
+    callback: impl FnOnce(&NeoJSGlobalContext) -> R,
+) -> Option<R> {
+    // SAFETY: the caller owns a live context. This additional reference is
+    // released after the QuickJS call and all values it returned are gone.
+    let global = unsafe {
+        ctx.as_ref()?;
+        Arc::increment_strong_count(ctx);
+        Arc::from_raw(ctx)
+    };
+    Some(callback(&global))
+}
+
 pub(crate) unsafe fn value_ref<'a>(value: JSValueRef) -> Option<&'a NeoJSValue> {
     // SAFETY: C callers must supply a live value; null is handled.
     unsafe { value.as_ref() }

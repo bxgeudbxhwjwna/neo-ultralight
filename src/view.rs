@@ -710,9 +710,9 @@ impl View {
         if javascript_enabled {
             if let Some(browser) = browser_context(this) {
                 let context = unsafe { (*this).js_context };
-                if let Some(global) = (unsafe { crate::javascript::context_ref(context) }) {
+                crate::javascript::with_context(context, |global| {
                     let _ = global.context.with(|ctx| crate::browser::Browser::ready(&ctx));
-                }
+                });
                 apply_browser_actions(this);
             }
         }
@@ -813,9 +813,9 @@ fn browser_context(this: ULView) -> Option<crate::browser::Shared> {
             browser_ref.attach(document);
         }
     }
-    if let Some(global) = (unsafe { crate::javascript::context_ref(context) }) {
+    crate::javascript::with_context(context, |global| {
         let _ = global.context.with(|ctx| browser.borrow_mut().attach_js(&ctx));
-    }
+    });
     Some(browser)
 }
 
@@ -874,11 +874,11 @@ fn sync_browser_url(this: ULView) {
     let Some(browser) = (unsafe { this.as_ref() }).and_then(|view| view.browser.clone()) else { return; };
     let url = unsafe { &*this }.url.clone();
     let context = unsafe { (*this).js_context };
-    if let Some(global) = (unsafe { crate::javascript::context_ref(context) }) {
+    crate::javascript::with_context(context, |global| {
         let _ = global.context.with(|ctx| {
             ctx.globals().get::<_, rquickjs::Function>("__neo_set_url")?.call::<_, ()>((url,))
         });
-    }
+    });
 }
 
 fn invoke_callback(
@@ -1087,9 +1087,9 @@ pub unsafe extern "C" fn ulUpdate(renderer: ULRenderer) {
             let generation = unsafe { (*view).navigation_generation };
             if let Some(browser) = browser_context(view) {
                 let context = unsafe { (*view).js_context };
-                if let Some(global) = (unsafe { crate::javascript::context_ref(context) }) {
+                crate::javascript::with_context(context, |global| {
                     let _ = global.context.with(|ctx| crate::browser::Browser::run_timers(&ctx, &browser));
-                }
+                });
                 if navigation_current(view, generation) {
                     apply_browser_actions(view);
                 }
@@ -1891,11 +1891,22 @@ pub unsafe extern "C" fn ulViewEvaluateScriptWithFrame(
         finish_view_operation(view);
         return ptr::null_mut();
     }
-    let view_ref = unsafe { &mut *view };
+    #[cfg(all(feature = "html", feature = "javascript"))]
+    apply_browser_actions(view);
+    if unsafe { view.as_ref() }.is_none_or(|view| view.destroy_pending) {
+        if !exception.is_null() {
+            unsafe { *exception = ptr::null_mut() };
+        }
+        finish_view_operation(view);
+        return ptr::null_mut();
+    }
     let (result, error) = match result {
         Ok(result) => (result, String::new()),
         Err(error) => (String::new(), error),
     };
+    // Store borrowed results only after DOM actions and host callbacks finish:
+    // those callbacks may reenter evaluation or request View destruction.
+    let view_ref = unsafe { &mut *view };
     let result = replace_borrowed(&mut view_ref.borrowed_script_result, &result);
     replace_borrowed(&mut view_ref.borrowed_exception, &error);
     if !exception.is_null() {
@@ -1903,8 +1914,6 @@ pub unsafe extern "C" fn ulViewEvaluateScriptWithFrame(
         // owned by the View as required by the C API.
         unsafe { *exception = view_ref.borrowed_exception };
     }
-    #[cfg(all(feature = "html", feature = "javascript"))]
-    apply_browser_actions(view);
     finish_view_operation(view);
     result
 }
@@ -2021,7 +2030,7 @@ fn handle_key(view: &mut View, event: &KeyEvent) {
         let target = browser.borrow().focused();
         let name = match event.event_type { 1 => "keyup", 2 => "keypress", _ => "keydown" };
         let key = if !event.text.is_empty() { event.text.clone() } else { key_name(event.virtual_key_code).to_owned() };
-        if let Some(global) = (unsafe { crate::javascript::context_ref(context) }) {
+        crate::javascript::with_context(context, |global| {
             let _ = global.context.with(|ctx| {
                 let properties = rquickjs::Object::new(ctx.clone())?;
                 properties.set("key", key)?;
@@ -2030,7 +2039,7 @@ fn handle_key(view: &mut View, event: &KeyEvent) {
                 properties.set("repeat", event.is_auto_repeat)?;
                 crate::browser::Browser::event(&ctx, &browser, target, name, properties)
             });
-        }
+        });
     }
     #[cfg(not(all(feature = "html", feature = "javascript")))]
     let _ = event;
@@ -2065,7 +2074,7 @@ pub unsafe extern "C" fn ulViewFireMouseEvent(view: ULView, mouse_event: ULMouse
             let down = event_type == 1;
             if let Some(browser) = browser_context(view) {
                 let context = view_ref.js_context;
-                if let Some(global) = (unsafe { crate::javascript::context_ref(context) }) {
+                crate::javascript::with_context(context, |global| {
                     let _ = global.context.with(|ctx| {
                         let target = browser.borrow_mut().hit_test(&ctx, x, y)?;
                         let properties = rquickjs::Object::new(ctx.clone())?;
