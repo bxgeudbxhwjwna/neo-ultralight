@@ -799,6 +799,9 @@ fn browser_context(this: ULView) -> Option<crate::browser::Shared> {
     }
     if view.browser.is_none() {
         view.browser = crate::browser::Browser::install(view.js_context, this);
+        // A network navigation creates its Browser after View::set_url. The
+        // bootstrap's default about:blank must not hide that committed URL.
+        sync_browser_url(this);
     }
     let browser = view.browser.clone()?;
     let context = view.js_context;
